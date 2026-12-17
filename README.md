@@ -147,6 +147,14 @@ When `_sd_alg` is absent, they use SHA-256 as required by
 The digest algorithm is independent of the JWS signature algorithm (`alg`,
 such as `ES256`), which is selected by the signer.
 
+### Claims that are always disclosed
+
+RFC 9901 §9.7 requires that content critical to an SD-JWT's validity is not
+selectively disclosable. Whatever strategy is passed to `issue_sd_jwt`, the
+root claims `iss`, `aud`, `exp`, `nbf` and `cnf` stay in plaintext. `iat` stays
+in plaintext too by default; call `SDJWTIssuer::with_selectively_disclosable_iat`
+to let the strategy make it selectively disclosable.
+
 ## Repository structure
 
 ### SD-JWT Rust crate
