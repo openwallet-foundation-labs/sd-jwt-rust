@@ -147,6 +147,16 @@ When `_sd_alg` is absent, they use SHA-256 as required by
 The digest algorithm is independent of the JWS signature algorithm (`alg`,
 such as `ES256`), which is selected by the signer.
 
+### Optional claims in a presentation
+
+`SDJWTHolder::create_presentation` fails if `claims_to_disclose` names a claim
+the SD-JWT does not carry. To disclose a claim only when it is there, give it
+the value `"optional"` instead of `true`:
+
+```rust
+let claims_to_disclose = json!({"given_name": true, "nickname": "optional"});
+```
+
 ## Repository structure
 
 ### SD-JWT Rust crate
