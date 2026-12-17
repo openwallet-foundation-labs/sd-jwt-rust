@@ -361,7 +361,8 @@ impl SDJWTIssuer {
     }
 
     /// The protected header of this Issuer's signatures — the first one and
-    /// every co-signature: the signer's header (`alg`, `kid`, `x5c`, `jwk`) and the SD-JWT `typ`.
+    /// every co-signature: the signer's header (`alg` and the parameters
+    /// identifying its key, see [crate::SDJWTSignerHeader]) and the SD-JWT `typ`.
     /// Built before any other work, so an unusable signer fails first.
     fn issuer_protected_header(&self) -> Result<crate::ProtectedHeader> {
         crypto_provider::signer_protected_header(self.signer.as_ref(), self.typ.clone())
