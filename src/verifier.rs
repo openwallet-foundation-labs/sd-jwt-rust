@@ -30,9 +30,10 @@ fn aud_matches(aud: Option<&Value>, expected: &str) -> bool {
     }
 }
 
-/// How far a Key Binding JWT's `iat` may be from the Verifier's clock
-/// (RFC 9901 §7.3 step 5e leaves the acceptable window to the Verifier).
-/// Both bounds are inclusive.
+/// How far a Key Binding JWT's `iat` may be from the Verifier's clock.
+/// RFC 9901 §7.3 step 5e requires the creation time to be within an
+/// acceptable window and does not define one. Both bounds are inclusive and
+/// work in whole seconds.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KbJwtIatWindow {
@@ -289,8 +290,8 @@ impl SDJWTVerifier {
                 "Invalid audience in KB-JWT".to_string(),
             ));
         }
-        // RFC 9901 §7.3 step 5e: the KB-JWT `iat` must be present, numeric,
-        // and within the Verifier's acceptable window.
+        // RFC 9901 §4.3 requires `iat` in the KB-JWT, and §7.3 step 5e that
+        // the creation time it gives is within an acceptable window.
         let iat = numeric_date(&claims, "iat")?.ok_or_else(|| {
             Error::InvalidInput("Missing required `iat` claim in KB-JWT".to_string())
         })?;
