@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 use std::ops::Add;
 use std::option::Option;
 use std::string::String;
+use std::time::Duration;
 use std::vec::Vec;
 
 use crate::crypto_provider::{SDJWTKeyRequest, SDJWTSignatureRole, SDJWTSignatureVerifier};
@@ -27,6 +28,80 @@ fn aud_matches(aud: Option<&Value>, expected: &str) -> bool {
         Some(Value::Array(items)) => items.iter().any(|item| item.as_str() == Some(expected)),
         _ => false,
     }
+}
+
+/// How far a Key Binding JWT's `iat` may be from the Verifier's clock
+/// (RFC 9901 §7.3 step 5e leaves the acceptable window to the Verifier).
+/// Both bounds are inclusive.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KbJwtIatWindow {
+    /// The oldest `iat` accepted, as an age.
+    pub max_age: Duration,
+    /// How far ahead of the Verifier's clock `iat` may be.
+    pub max_future_skew: Duration,
+}
+
+impl KbJwtIatWindow {
+    pub fn new(max_age: Duration, max_future_skew: Duration) -> Self {
+        Self {
+            max_age,
+            max_future_skew,
+        }
+    }
+}
+
+impl Default for KbJwtIatWindow {
+    /// At most 5 minutes old and at most 60 seconds in the future.
+    fn default() -> Self {
+        Self {
+            max_age: Duration::from_secs(300),
+            max_future_skew: Duration::from_secs(crate::CLOCK_SKEW_LEEWAY_SECONDS),
+        }
+    }
+}
+
+/// Verification settings beyond the presentation itself, for
+/// [SDJWTVerifier::new_with_options]. The default is what
+/// [SDJWTVerifier::new] applies.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default)]
+pub struct SDJWTVerifierOptions {
+    /// Which Issuer signatures of a multi-signature (General JSON) SD-JWT
+    /// must verify.
+    pub signature_policy: SDJWTSignaturePolicy,
+    /// The acceptable window for the Key Binding JWT's `iat`.
+    pub kb_iat_window: KbJwtIatWindow,
+}
+
+impl SDJWTVerifierOptions {
+    pub fn with_signature_policy(mut self, signature_policy: SDJWTSignaturePolicy) -> Self {
+        self.signature_policy = signature_policy;
+        self
+    }
+
+    pub fn with_kb_iat_window(mut self, kb_iat_window: KbJwtIatWindow) -> Self {
+        self.kb_iat_window = kb_iat_window;
+        self
+    }
+}
+
+/// RFC 9901 §7.3 step 5e: the Key Binding JWT's creation time must be within
+/// the Verifier's acceptable window around `now`.
+fn check_kb_jwt_iat(iat: f64, now: u64, window: &KbJwtIatWindow) -> Result<()> {
+    let latest = now.saturating_add(window.max_future_skew.as_secs());
+    if iat > latest as f64 {
+        return Err(Error::InvalidInput(
+            "Key Binding JWT `iat` is in the future".to_string(),
+        ));
+    }
+    let earliest = now.saturating_sub(window.max_age.as_secs());
+    if iat < earliest as f64 {
+        return Err(Error::InvalidInput(
+            "Key Binding JWT `iat` is too old".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 pub struct SDJWTVerifier {
@@ -88,6 +163,32 @@ impl SDJWTVerifier {
         serialization_format: SDJWTSerializationFormat,
         signature_policy: SDJWTSignaturePolicy,
     ) -> Result<Self> {
+        Self::new_with_options(
+            signature_verifier,
+            sd_jwt_presentation,
+            expected_aud,
+            expected_nonce,
+            serialization_format,
+            SDJWTVerifierOptions::default().with_signature_policy(signature_policy),
+        )
+    }
+
+    /// Like [SDJWTVerifier::new], with explicit [SDJWTVerifierOptions]: the
+    /// Issuer-signature policy and the acceptable window for the Key Binding
+    /// JWT's `iat`.
+    ///
+    /// # Arguments
+    /// * `options` - Verification settings, see [SDJWTVerifierOptions].
+    ///
+    /// The other arguments are those of [SDJWTVerifier::new].
+    pub fn new_with_options(
+        signature_verifier: Box<dyn SDJWTSignatureVerifier>,
+        sd_jwt_presentation: String,
+        expected_aud: Option<String>,
+        expected_nonce: Option<String>,
+        serialization_format: SDJWTSerializationFormat,
+        options: SDJWTVerifierOptions,
+    ) -> Result<Self> {
         if expected_aud.is_some() != expected_nonce.is_some() {
             return Err(Error::InvalidInput(
                 "Either both expected_aud and expected_nonce must be provided or both must be None"
@@ -107,9 +208,10 @@ impl SDJWTVerifier {
         };
 
         verifier.sd_jwt_engine.parse_sd_jwt(sd_jwt_presentation)?;
-        verifier.sd_jwt_payload = verifier
-            .sd_jwt_engine
-            .process_issuer_jwt(Some(verifier.signature_verifier.as_ref()), signature_policy)?;
+        verifier.sd_jwt_payload = verifier.sd_jwt_engine.process_issuer_jwt(
+            Some(verifier.signature_verifier.as_ref()),
+            options.signature_policy,
+        )?;
         verifier
             .sd_jwt_engine
             .set_digest_algorithm(&verifier.sd_jwt_payload)?;
@@ -122,13 +224,22 @@ impl SDJWTVerifier {
         verifier.verified_claims = verifier.extract_sd_claims()?;
 
         if let (Some(expected_aud), Some(expected_nonce)) = (expected_aud, expected_nonce) {
-            verifier.verify_key_binding_jwt(expected_aud, expected_nonce)?;
+            verifier.verify_key_binding_jwt(
+                expected_aud,
+                expected_nonce,
+                &options.kb_iat_window,
+            )?;
         }
 
         Ok(verifier)
     }
 
-    fn verify_key_binding_jwt(&self, expected_aud: String, expected_nonce: String) -> Result<()> {
+    fn verify_key_binding_jwt(
+        &self,
+        expected_aud: String,
+        expected_nonce: String,
+        kb_iat_window: &KbJwtIatWindow,
+    ) -> Result<()> {
         let holder_public_key_payload_jwk = match &self.holder_public_key_payload {
             None => {
                 return Err(Error::KeyNotFound(
@@ -178,16 +289,12 @@ impl SDJWTVerifier {
                 "Invalid audience in KB-JWT".to_string(),
             ));
         }
-        // The KB-JWT `iat` must be present, numeric, and not in the future; a
-        // past-side max-age window is left to the application.
+        // RFC 9901 §7.3 step 5e: the KB-JWT `iat` must be present, numeric,
+        // and within the Verifier's acceptable window.
         let iat = numeric_date(&claims, "iat")?.ok_or_else(|| {
             Error::InvalidInput("Missing required `iat` claim in KB-JWT".to_string())
         })?;
-        if iat > now_seconds()?.saturating_add(crate::CLOCK_SKEW_LEEWAY_SECONDS) as f64 {
-            return Err(Error::InvalidInput(
-                "Key Binding JWT `iat` is in the future".to_string(),
-            ));
-        }
+        check_kb_jwt_iat(iat, now_seconds()?, kb_iat_window)?;
         let sd_hash = self.key_binding_digest_hash()?;
         if claims.get(KB_DIGEST_KEY) != Some(&Value::String(sd_hash)) {
             return Err(Error::InvalidInput("Invalid digest in KB-JWT".to_string()));
@@ -429,6 +536,10 @@ mod tests {
     use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header};
     use rstest::rstest;
     use serde_json::{json, Map, Value};
+    use std::time::Duration;
+
+    use super::{KbJwtIatWindow, SDJWTVerifierOptions};
+    use crate::error::{Error, Result};
 
     const PRIVATE_ISSUER_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgUr2bNKuBPOrAaxsR\nnbSH6hIhmNTxSGXshDSUD1a1y7ihRANCAARvbx3gzBkyPDz7TQIbjF+ef1IsxUwz\nX1KWpmlVv+421F7+c1sLqGk4HUuoVeN8iOoAcE547pJhUEJyf5Asc6pP\n-----END PRIVATE KEY-----\n";
     const PUBLIC_ISSUER_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEb28d4MwZMjw8+00CG4xfnn9SLMVM\nM19SlqZpVb/uNtRe/nNbC6hpOB1LqFXjfIjqAHBOeO6SYVBCcn+QLHOqTw==\n-----END PUBLIC KEY-----\n";
@@ -1235,8 +1346,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reject_kb_jwt_with_future_iat() {
+    /// A valid FlattenedJson presentation whose Key Binding JWT was re-signed
+    /// by the Holder with `iat` replaced, plus the `aud` and `nonce` it binds.
+    fn presentation_with_kb_iat(iat: Value) -> (String, Option<String>, Option<String>) {
         let user_claims = json!({
             "address": {
                 "street_address": "Schulstr. 12",
@@ -1277,27 +1389,54 @@ mod tests {
         )
         .unwrap();
 
-        // Tamper: re-sign the KB-JWT with a far-future `iat`. The signature is
-        // valid, but RFC 9901 §7.3 requires the creation time to be within an acceptable
-        // window, so the verifier must reject it.
+        // Re-sign the KB-JWT so its signature stays valid with the new `iat`.
         let mut json: SDJWTFlattenedJson = serde_json::from_str(&presentation).unwrap();
         let original_kb_jwt = json.header.kb_jwt.clone().unwrap();
         let kb_parts: Vec<&str> = original_kb_jwt.split('.').collect();
         let payload_bytes = base64url_decode(kb_parts[1]).unwrap();
         let mut kb_payload: Map<String, Value> = serde_json::from_slice(&payload_bytes).unwrap();
-        kb_payload.insert("iat".to_string(), Value::from(9999999999u64));
+        kb_payload.insert("iat".to_string(), iat);
 
         let resign_key = holder_ed25519_signing_key();
         let mut header = Header::new(Algorithm::EdDSA);
         header.typ = Some(crate::KB_JWT_TYP_HEADER.to_string());
-        let tampered_kb_jwt = jsonwebtoken::encode(&header, &kb_payload, &resign_key).unwrap();
+        json.header.kb_jwt = Some(jsonwebtoken::encode(&header, &kb_payload, &resign_key).unwrap());
 
-        json.header.kb_jwt = Some(tampered_kb_jwt);
-        let tampered_presentation = serde_json::to_string(&json).unwrap();
+        (serde_json::to_string(&json).unwrap(), aud, nonce)
+    }
+
+    fn verify_with_kb_iat(iat: Value, options: SDJWTVerifierOptions) -> Result<SDJWTVerifier> {
+        let (presentation, aud, nonce) = presentation_with_kb_iat(iat);
+        SDJWTVerifier::new_with_options(
+            verifier_signature_verifier(),
+            presentation,
+            aud,
+            nonce,
+            SDJWTSerializationFormat::FlattenedJson,
+            options,
+        )
+    }
+
+    fn window(max_age_secs: u64, max_future_skew_secs: u64) -> SDJWTVerifierOptions {
+        SDJWTVerifierOptions::default().with_kb_iat_window(KbJwtIatWindow::new(
+            Duration::from_secs(max_age_secs),
+            Duration::from_secs(max_future_skew_secs),
+        ))
+    }
+
+    fn now() -> u64 {
+        crate::utils::now_seconds().unwrap()
+    }
+
+    #[test]
+    fn reject_kb_jwt_with_future_iat() {
+        // The signature is valid, but RFC 9901 §7.3 requires the creation time
+        // to be within an acceptable window, so the verifier must reject it.
+        let (presentation, aud, nonce) = presentation_with_kb_iat(Value::from(9999999999u64));
 
         let result = SDJWTVerifier::new(
             verifier_signature_verifier(),
-            tampered_presentation,
+            presentation,
             aud,
             nonce,
             SDJWTSerializationFormat::FlattenedJson,
@@ -1307,6 +1446,83 @@ mod tests {
             result.is_err(),
             "Verifier accepted KB-JWT presentation with a future `iat`",
         );
+    }
+
+    #[test]
+    fn accept_kb_jwt_iat_inside_default_window() {
+        let result = verify_with_kb_iat(Value::from(now() - 200), Default::default());
+        assert!(result.is_ok(), "{:?}", result.err());
+    }
+
+    #[test]
+    fn reject_kb_jwt_iat_older_than_default_window() {
+        match verify_with_kb_iat(Value::from(now() - 400), Default::default()) {
+            Err(Error::InvalidInput(message)) => {
+                assert!(message.contains("too old"), "got: {message}")
+            }
+            Err(other) => panic!("expected InvalidInput, got: {other}"),
+            Ok(_) => panic!("Verifier accepted a KB-JWT older than the default window"),
+        }
+    }
+
+    #[test]
+    fn accept_fractional_kb_jwt_iat() {
+        let iat = (now() - 200) as f64 + 0.5;
+        let result = verify_with_kb_iat(json!(iat), Default::default());
+        assert!(result.is_ok(), "{:?}", result.err());
+    }
+
+    #[test]
+    fn reject_non_numeric_kb_jwt_iat() {
+        assert!(verify_with_kb_iat(json!("yesterday"), Default::default()).is_err());
+    }
+
+    #[test]
+    fn custom_window_tightens_max_age() {
+        assert!(verify_with_kb_iat(Value::from(now() - 60), window(10, 60)).is_err());
+    }
+
+    #[test]
+    fn custom_window_widens_max_age() {
+        let result = verify_with_kb_iat(Value::from(now() - 400), window(3600, 60));
+        assert!(result.is_ok(), "{:?}", result.err());
+    }
+
+    #[test]
+    fn custom_window_tightens_future_skew() {
+        assert!(verify_with_kb_iat(Value::from(now() + 30), window(300, 0)).is_err());
+    }
+
+    #[test]
+    fn huge_max_age_does_not_overflow() {
+        let options = SDJWTVerifierOptions::default()
+            .with_kb_iat_window(KbJwtIatWindow::new(Duration::MAX, Duration::from_secs(60)));
+        let result = verify_with_kb_iat(Value::from(1u64), options);
+        assert!(result.is_ok(), "{:?}", result.err());
+    }
+
+    #[test]
+    fn new_uses_default_window() {
+        let (presentation, aud, nonce) = presentation_with_kb_iat(Value::from(now() - 400));
+        let result = SDJWTVerifier::new(
+            verifier_signature_verifier(),
+            presentation,
+            aud,
+            nonce,
+            SDJWTSerializationFormat::FlattenedJson,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn kb_jwt_iat_window_bounds_are_inclusive() {
+        use super::check_kb_jwt_iat;
+        let window = KbJwtIatWindow::default();
+        let now = 1_000_000;
+        assert!(check_kb_jwt_iat(999_700.0, now, &window).is_ok());
+        assert!(check_kb_jwt_iat(1_000_060.0, now, &window).is_ok());
+        assert!(check_kb_jwt_iat(999_699.0, now, &window).is_err());
+        assert!(check_kb_jwt_iat(1_000_061.0, now, &window).is_err());
     }
 
     #[test]
