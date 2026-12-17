@@ -32,3 +32,14 @@ strum = { version = "0.28.0", default-features = false, features = ["std", "deri
 [dev-dependencies]
 rstest = "0.27.0"
 regex = "1.10"
+
+# On wasm32-unknown-unknown, randomness and the clock come from the JavaScript host.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+# Not used directly: enables the JavaScript backend of both getrandom versions
+# in the dependency tree (0.2 via jsonwebtoken, 0.4 via rand).
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
+js-sys = "0.3"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
+wasm-bindgen-test = "0.3"

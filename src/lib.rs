@@ -22,6 +22,7 @@ pub use {
     holder::SDJWTHolder,
     issuer::ClaimsForSelectiveDisclosureStrategy,
     issuer::SDJWTIssuer,
+    utils::{MaybeSend, MaybeSync},
     verifier::SDJWTVerifier,
 };
 

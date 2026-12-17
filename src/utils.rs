@@ -57,11 +57,19 @@ pub(crate) fn base64_standard_decode(b64data: &str) -> Result<Vec<u8>> {
         .map_err(|e| Error::DeserializationError(e.to_string()))
 }
 
+/// Seconds since the Unix epoch.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn now_seconds() -> Result<u64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .map_err(|e| Error::ConversionError(format!("timestamp: {}", e)))
+}
+
+/// Seconds since the Unix epoch, read from the JavaScript host.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn now_seconds() -> Result<u64> {
+    Ok((js_sys::Date::now() / 1000.0) as u64)
 }
 
 pub(crate) fn generate_salt() -> String {
@@ -100,3 +108,27 @@ pub(crate) fn numeric_date(
             .ok_or_else(|| Error::InvalidInput(format!("`{}` is not a valid NumericDate", claim))),
     }
 }
+
+/// `Send`, except on wasm32-unknown-unknown, where every type qualifies.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub trait MaybeSend: Send {}
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl<T: ?Sized + Send> MaybeSend for T {}
+
+/// `Send`, except on wasm32-unknown-unknown, where every type qualifies.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub trait MaybeSend {}
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+impl<T: ?Sized> MaybeSend for T {}
+
+/// `Sync`, except on wasm32-unknown-unknown, where every type qualifies.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub trait MaybeSync: Sync {}
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl<T: ?Sized + Sync> MaybeSync for T {}
+
+/// `Sync`, except on wasm32-unknown-unknown, where every type qualifies.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub trait MaybeSync {}
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+impl<T: ?Sized> MaybeSync for T {}

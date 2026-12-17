@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::error::{Error, Result};
-use crate::utils::{base64url_decode, base64url_encode};
+use crate::utils::{base64url_decode, base64url_encode, MaybeSend, MaybeSync};
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey};
 use serde::Serialize;
@@ -58,7 +58,7 @@ pub struct SDJWTKeyRequest {
 ///
 /// An Issuer signs with one signer per signature (see [crate::SDJWTIssuer::add_signature]);
 /// a Holder signs Key Binding JWTs with its own signer.
-pub trait SDJWTSigner: Send + Sync {
+pub trait SDJWTSigner: MaybeSend + MaybeSync {
     /// Header parameters the library writes to the protected header of every
     /// JWS this signer signs: the `alg` of [Self::sign] and the parameters
     /// identifying its key.
@@ -116,7 +116,7 @@ impl SDJWTSignerHeader {
 /// Issuer-signed JWT and the Holder's over the Key Binding JWT.
 /// `message` is the raw JWS signing input; `signature` is raw bytes.
 /// Key selection and trust are the implementation's responsibility, see [SDJWTKeyRequest].
-pub trait SDJWTSignatureVerifier: Send + Sync {
+pub trait SDJWTSignatureVerifier: MaybeSend + MaybeSync {
     /// JWS `alg` values accepted when verifying a `role` signature — the
     /// RFC 8725 §3.1 algorithm allowlist.
     /// JWT whose header `alg` is not in this list is rejected.
@@ -457,6 +457,20 @@ mod tests {
 
     const PRIVATE_ISSUER_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgUr2bNKuBPOrAaxsR\nnbSH6hIhmNTxSGXshDSUD1a1y7ihRANCAARvbx3gzBkyPDz7TQIbjF+ef1IsxUwz\nX1KWpmlVv+421F7+c1sLqGk4HUuoVeN8iOoAcE547pJhUEJyf5Asc6pP\n-----END PRIVATE KEY-----\n";
     const PUBLIC_ISSUER_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEb28d4MwZMjw8+00CG4xfnn9SLMVM\nM19SlqZpVb/uNtRe/nNbC6hpOB1LqFXjfIjqAHBOeO6SYVBCcn+QLHOqTw==\n-----END PUBLIC KEY-----\n";
+
+    /// These stay `Send + Sync` on native targets.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn crypto_traits_are_send_and_sync_on_native() {
+        fn assert_send_sync<T: ?Sized + Send + Sync>() {}
+        assert_send_sync::<dyn SDJWTSigner>();
+        assert_send_sync::<dyn SDJWTSignatureVerifier>();
+        assert_send_sync::<Box<dyn SDJWTSigner>>();
+        assert_send_sync::<Box<dyn SDJWTSignatureVerifier>>();
+        assert_send_sync::<crate::SDJWTIssuer>();
+        assert_send_sync::<crate::SDJWTHolder>();
+        assert_send_sync::<crate::SDJWTVerifier>();
+    }
 
     fn request(alg: &str) -> SDJWTKeyRequest {
         SDJWTKeyRequest {
