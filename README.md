@@ -155,6 +155,10 @@ root claims `iss`, `aud`, `exp`, `nbf` and `cnf` stay in plaintext. `iat` stays
 in plaintext too by default; call `SDJWTIssuer::with_selectively_disclosable_iat`
 to let the strategy make it selectively disclosable.
 
+`aud` is kept whole: making individual entries of an `aud` array selectively
+disclosable, which §9.7 permits, is not supported. If the claims carry a `cnf`
+with a `jwk` and `holder_key` is passed too, the two must be the same key.
+
 ## Repository structure
 
 ### SD-JWT Rust crate

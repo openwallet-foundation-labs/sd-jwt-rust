@@ -24,10 +24,11 @@ use crate::{
 };
 
 /// Root claims that are never made selectively disclosable. RFC 9901 §9.7
-/// names `iss`, `aud`, `exp`, `nbf` and `cnf` as security critical, and an
-/// Issuer MUST NOT make such content selectively disclosable; `iat` is kept
-/// in plaintext too unless [SDJWTIssuer::with_selectively_disclosable_iat]
-/// is used.
+/// forbids an Issuer from making content that is critical to the SD-JWT's
+/// authenticity or validity selectively disclosable, and says `iss`, `aud`,
+/// `exp`, `nbf` and `cnf` SHOULD be considered security critical; which
+/// other claims are depends on the application. `iat` is kept in plaintext
+/// too unless [SDJWTIssuer::with_selectively_disclosable_iat] is used.
 const ALWAYS_REVEALED_ROOT_KEYS: [&str; 6] = ["iss", "iat", "exp", "nbf", "aud", "cnf"];
 
 pub struct SDJWTIssuer {
@@ -162,9 +163,9 @@ impl SDJWTIssuer {
 
     /// Lets `iat` be selectively disclosable when the strategy passed to
     /// [Self::issue_sd_jwt] selects it. By default `iat` is always in
-    /// plaintext, like the claims RFC 9901 §9.7 treats as security critical
-    /// (`iss`, `aud`, `exp`, `nbf`, `cnf`), which are never selectively
-    /// disclosable.
+    /// plaintext, like the claims RFC 9901 §9.7 says should be considered
+    /// security critical (`iss`, `aud`, `exp`, `nbf`, `cnf`), which this
+    /// Issuer never makes selectively disclosable.
     pub fn with_selectively_disclosable_iat(mut self) -> Self {
         self.selectively_disclosable_iat = true;
         self
@@ -287,18 +288,26 @@ impl SDJWTIssuer {
         self.sd_jwt_payload.append(&mut always_revealed_claims);
 
         if let Some(holder_key) = &self.holder_key {
-            let holder_cnf = json!({JWK_KEY: holder_key});
-            // A `cnf` claim is always in plaintext, so it and `holder_key`
-            // would both name the key the SD-JWT is bound to.
             match self.sd_jwt_payload.get(CNF_KEY) {
-                Some(cnf) if cnf != &holder_cnf => {
-                    return Err(Error::InvalidInput(
-                        "The `cnf` claim does not match `holder_key`".to_string(),
-                    ));
-                }
-                Some(_) => {}
                 None => {
-                    self.sd_jwt_payload.insert(CNF_KEY.to_owned(), holder_cnf);
+                    self.sd_jwt_payload
+                        .insert(CNF_KEY.to_owned(), json!({JWK_KEY: holder_key}));
+                }
+                // A `cnf` claim is always in plaintext, so its `jwk` and
+                // `holder_key` would both name the key the SD-JWT is bound
+                // to. A `cnf` using another confirmation method (RFC 9901
+                // §4.1.2, RFC 7800 §3) is kept as the caller wrote it.
+                Some(cnf) => {
+                    if let Some(cnf_jwk) = cnf.get(JWK_KEY) {
+                        let same_key = serde_json::from_value::<Jwk>(cnf_jwk.clone())
+                            .is_ok_and(|cnf_jwk| &cnf_jwk == holder_key);
+                        if !same_key {
+                            return Err(Error::InvalidInput(
+                                "The `jwk` of the `cnf` claim does not match `holder_key`"
+                                    .to_string(),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -617,6 +626,28 @@ mod tests {
             Err(other) => panic!("expected InvalidInput, got: {other}"),
             Ok(_) => panic!("issued an SD-JWT with a `cnf` claim that is not `holder_key`"),
         }
+    }
+
+    fn issued_cnf(claims: serde_json::Value) -> serde_json::Value {
+        let sd_jwt = issue_with_holder_key(claims).unwrap();
+        let issuer_jwt = sd_jwt.split('~').next().unwrap();
+        jwt_payload_decode(issuer_jwt.split('.').nth(1).unwrap()).unwrap()["cnf"].clone()
+    }
+
+    #[test]
+    fn cnf_claim_with_another_confirmation_method_is_kept() {
+        // RFC 7800 §3.4: `cnf` may identify the key by `kid` instead of `jwk`.
+        let mut claims = claims_with_validity_claims();
+        claims["cnf"] = json!({"kid": "dfd1aa97-6d8d-4575-a0fe-34b96de2bfad"});
+        assert_eq!(issued_cnf(claims.clone()), claims["cnf"]);
+    }
+
+    #[test]
+    fn cnf_claim_with_holder_key_and_other_members_is_kept() {
+        let holder_jwk: serde_json::Value = serde_json::from_str(HOLDER_JWK).unwrap();
+        let mut claims = claims_with_validity_claims();
+        claims["cnf"] = json!({"jwk": holder_jwk, "x-extra": 1});
+        assert_eq!(issued_cnf(claims.clone()), claims["cnf"]);
     }
 
     #[test]
