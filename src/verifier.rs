@@ -163,6 +163,10 @@ impl SDJWTVerifier {
             alg: header.alg().to_owned(),
             x5c: header.x5c_der()?,
             jwk: Some(jwk_json),
+            jku: header.jku().map(str::to_owned),
+            x5u: header.x5u().map(str::to_owned),
+            x5t: header.x5t().map(str::to_owned),
+            x5t_s256: header.x5t_s256().map(str::to_owned),
         };
         let claims = SDJWTCommon::verify_compact_jws(
             key_binding_jwt,
@@ -430,6 +434,8 @@ mod tests {
     use rstest::rstest;
     use serde_json::{json, Map, Value};
 
+    use crate::error::Error;
+
     const PRIVATE_ISSUER_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgUr2bNKuBPOrAaxsR\nnbSH6hIhmNTxSGXshDSUD1a1y7ihRANCAARvbx3gzBkyPDz7TQIbjF+ef1IsxUwz\nX1KWpmlVv+421F7+c1sLqGk4HUuoVeN8iOoAcE547pJhUEJyf5Asc6pP\n-----END PRIVATE KEY-----\n";
     const PUBLIC_ISSUER_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEb28d4MwZMjw8+00CG4xfnn9SLMVM\nM19SlqZpVb/uNtRe/nNbC6hpOB1LqFXjfIjqAHBOeO6SYVBCcn+QLHOqTw==\n-----END PUBLIC KEY-----\n";
     const PRIVATE_ISSUER_ED25519_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMFECAQEwBQYDK2VwBCIEIF93k6rxZ8W38cm0rOwfGdH+YY3k10hP+7gd0falPLg0\ngSEAdW31QyWzfed4EPcw1rYuUa1QU+fXEL0HhdAfYZRkihc=\n-----END PRIVATE KEY-----\n";
@@ -621,6 +627,174 @@ mod tests {
             }
         }
         Box::new(Es384OnlyVerifier)
+    }
+
+    type CapturedRequests = std::sync::Arc<std::sync::Mutex<Vec<crate::SDJWTKeyRequest>>>;
+
+    /// Wraps a signature verifier, recording every key request it is offered.
+    struct Capturing(Box<dyn crate::SDJWTSignatureVerifier>, CapturedRequests);
+
+    impl crate::SDJWTSignatureVerifier for Capturing {
+        fn allowed_algs(
+            &self,
+            role: crate::SDJWTSignatureRole,
+        ) -> crate::error::Result<Vec<String>> {
+            self.0.allowed_algs(role)
+        }
+        fn verify(
+            &self,
+            message: &[u8],
+            signature: &[u8],
+            request: &crate::SDJWTKeyRequest,
+        ) -> crate::error::Result<()> {
+            self.1.lock().unwrap().push(request.clone());
+            self.0.verify(message, signature, request)
+        }
+    }
+
+    fn header_param_claims() -> Value {
+        json!({"iss": "https://example.com/issuer", "exp": 1883000000, "sub": "user-1"})
+    }
+
+    fn issuer_signer_with_header_params() -> Box<dyn crate::SDJWTSigner> {
+        Box::new(
+            crate::SDJWTSignerBuiltin::new(crate::SDJWTKeyWithAlg::new(
+                es256_signing_key(),
+                crate::DEFAULT_SIGNING_ALG,
+            ))
+            .unwrap()
+            .with_jku("https://example.com/jwks")
+            .with_x5u("https://example.com/cert.pem")
+            .with_x5t("dGh1bWI")
+            .with_x5t_s256("dGh1bWIyNTY"),
+        )
+    }
+
+    fn issue_compact(signer: Box<dyn crate::SDJWTSigner>, holder_key: Option<&str>) -> String {
+        SDJWTIssuer::new(signer)
+            .issue_sd_jwt(
+                header_param_claims(),
+                ClaimsForSelectiveDisclosureStrategy::AllLevels,
+                holder_key.map(|jwk| serde_json::from_str(jwk).unwrap()),
+                false,
+                SDJWTSerializationFormat::Compact,
+            )
+            .unwrap()
+    }
+
+    fn protected_header(compact_sd_jwt: &str) -> Value {
+        let header = compact_sd_jwt.split('.').next().unwrap();
+        serde_json::from_slice(&base64url_decode(header).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn signer_header_params_reach_the_protected_header() {
+        let header = protected_header(&issue_compact(issuer_signer_with_header_params(), None));
+        assert_eq!(header["jku"], "https://example.com/jwks");
+        assert_eq!(header["x5u"], "https://example.com/cert.pem");
+        assert_eq!(header["x5t"], "dGh1bWI");
+        assert_eq!(header["x5t#S256"], "dGh1bWIyNTY");
+    }
+
+    #[test]
+    fn unset_header_params_are_omitted() {
+        let header = protected_header(&issue_compact(issuer_signer(), None));
+        for param in ["jku", "x5u", "x5t", "x5t#S256"] {
+            assert!(header.get(param).is_none(), "unexpected `{param}`");
+        }
+    }
+
+    #[test]
+    fn key_request_carries_header_params() {
+        let sd_jwt = issue_compact(issuer_signer_with_header_params(), None);
+        let captured = CapturedRequests::default();
+        SDJWTVerifier::new(
+            Box::new(Capturing(verifier_signature_verifier(), captured.clone())),
+            sd_jwt,
+            None,
+            None,
+            SDJWTSerializationFormat::Compact,
+        )
+        .unwrap();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.role, crate::SDJWTSignatureRole::IssuerJwt);
+        assert_eq!(request.jku.as_deref(), Some("https://example.com/jwks"));
+        assert_eq!(request.x5u.as_deref(), Some("https://example.com/cert.pem"));
+        assert_eq!(request.x5t.as_deref(), Some("dGh1bWI"));
+        assert_eq!(request.x5t_s256.as_deref(), Some("dGh1bWIyNTY"));
+    }
+
+    #[test]
+    fn kb_jwt_key_request_carries_header_params() {
+        let sd_jwt = issue_compact(issuer_signer(), Some(HOLDER_JWK_KEY_ED25519));
+        let kb_signer = crate::SDJWTSignerBuiltin::new(crate::SDJWTKeyWithAlg::new(
+            holder_ed25519_signing_key(),
+            "EdDSA",
+        ))
+        .unwrap()
+        .with_x5t_s256("a2I");
+        let nonce = Some(String::from("testNonce"));
+        let aud = Some(String::from("testAud"));
+        let presentation = SDJWTHolder::new(
+            holder_verifier(),
+            Some(Box::new(kb_signer)),
+            sd_jwt,
+            SDJWTSerializationFormat::Compact,
+        )
+        .unwrap()
+        .create_presentation(
+            header_param_claims().as_object().unwrap().clone(),
+            nonce.clone(),
+            aud.clone(),
+        )
+        .unwrap();
+
+        let captured = CapturedRequests::default();
+        SDJWTVerifier::new(
+            Box::new(Capturing(verifier_signature_verifier(), captured.clone())),
+            presentation,
+            aud,
+            nonce,
+            SDJWTSerializationFormat::Compact,
+        )
+        .unwrap();
+
+        let requests = captured.lock().unwrap();
+        let kb_request = requests
+            .iter()
+            .find(|request| request.role == crate::SDJWTSignatureRole::KeyBindingJwt)
+            .expect("no Key Binding JWT request");
+        assert_eq!(kb_request.x5t_s256.as_deref(), Some("a2I"));
+        assert_eq!(kb_request.jku, None);
+    }
+
+    #[rstest]
+    #[case("jku")]
+    #[case("x5u")]
+    #[case("x5t")]
+    #[case("x5t#S256")]
+    fn non_string_header_param_is_rejected(#[case] param: &str) {
+        let sd_jwt = issue_compact(issuer_signer(), None);
+        let (_, rest) = sd_jwt.split_once('.').unwrap();
+        let header = base64url_encode(json!({"alg": "ES256", param: 7}).to_string().as_bytes());
+        let result = SDJWTVerifier::new(
+            verifier_signature_verifier(),
+            format!("{header}.{rest}"),
+            None,
+            None,
+            SDJWTSerializationFormat::Compact,
+        );
+        match result {
+            Err(Error::InvalidInput(message)) => assert!(
+                message.contains(&format!("`{param}` must be a string")),
+                "got: {message}"
+            ),
+            Err(other) => panic!("expected InvalidInput, got: {other}"),
+            Ok(_) => panic!("accepted a non-string `{param}` header parameter"),
+        }
     }
 
     #[test]
