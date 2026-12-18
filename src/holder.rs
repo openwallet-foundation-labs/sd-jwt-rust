@@ -9,11 +9,18 @@ use crate::{
 use error::{Error, Result};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
+#[cfg(feature = "delegate")]
+use std::collections::HashSet;
 use std::ops::Add;
 
 use crate::crypto_provider::{self, SDJWTSignatureVerifier, SDJWTSigner};
 use crate::utils::now_seconds;
 use crate::SDJWTCommon;
+#[cfg(feature = "delegate")]
+use crate::{
+    delegate::{self, ChainBindingMode, ChainLink, DelegationChain},
+    DELEGATE_PAYLOAD_KEY, DIGEST_ALG_KEY, ISSUER_JWT_HASH_KEY, MAX_DELEGATION_DEPTH,
+};
 use crate::{
     COMBINED_SERIALIZATION_FORMAT_SEPARATOR, KB_DIGEST_KEY, KB_JWT_TYP_HEADER, SD_DIGESTS_KEY,
     SD_LIST_PREFIX,
@@ -43,6 +50,8 @@ pub struct SDJWTHolder {
     serialized_key_binding_jwt: String,
     sd_jwt_payload: Map<String, Value>,
     serialized_sd_jwt: String,
+    #[cfg(feature = "delegate")]
+    selected_alternative: usize,
 }
 
 impl SDJWTHolder {
@@ -161,6 +170,8 @@ impl SDJWTHolder {
             serialized_key_binding_jwt: "".to_string(),
             sd_jwt_payload: Map::new(),
             serialized_sd_jwt: "".to_string(),
+            #[cfg(feature = "delegate")]
+            selected_alternative: 0,
         };
 
         holder
@@ -203,7 +214,8 @@ impl SDJWTHolder {
     ///   whose value is `true` must exist in the SD-JWT; one whose value is the
     ///   string `"optional"` is disclosed if the SD-JWT carries it and skipped
     ///   otherwise. In an array, `"optional"` discloses the element at its
-    ///   position, like `true`; positions do not count decoy digests.
+    ///   position, like `true`; positions do not count decoy digests. For a delegated
+    ///   SD-JWT it must be empty: its Disclosures are chosen when delegating.
     /// * `nonce` - Nonce to be used in the key-binding JWT
     /// * `aud` - Audience to be used in the key-binding JWT
     ///
@@ -222,6 +234,15 @@ impl SDJWTHolder {
         }
         self.key_binding_jwt_payload = Default::default();
         self.serialized_key_binding_jwt = Default::default();
+        #[cfg(feature = "delegate")]
+        if self.sd_jwt_engine.delegation_chain.is_some() {
+            if !claims_to_disclose.is_empty() {
+                return Err(Error::InvalidInput(
+                    "Disclosures of a Delegate SD-JWT are chosen when delegating".to_string(),
+                ));
+            }
+            return self.create_chain_presentation(nonce, aud).await;
+        }
         self.hs_disclosures = self.select_disclosures(&self.sd_jwt_payload, claims_to_disclose)?;
 
         if let (Some(nonce), Some(aud)) = (nonce, aud) {
@@ -471,6 +492,17 @@ impl SDJWTHolder {
         Ok(hash_to_disclosure)
     }
     async fn create_key_binding_jwt(&mut self, nonce: String, aud: String) -> Result<String> {
+        let sd_hash = self.key_binding_digest_hash();
+        self.sign_key_binding_jwt(nonce, aud, sd_hash).await
+    }
+
+    /// Signs a Key Binding JWT carrying `sd_hash`.
+    async fn sign_key_binding_jwt(
+        &mut self,
+        nonce: String,
+        aud: String,
+        sd_hash: String,
+    ) -> Result<String> {
         let signer = self.key_binding_signer.as_deref().ok_or_else(|| {
             Error::InvalidInput("Key Binding requires a Key Binding signer".to_string())
         })?;
@@ -482,7 +514,6 @@ impl SDJWTHolder {
             .insert("aud".to_string(), aud.into());
         self.key_binding_jwt_payload
             .insert("iat".to_string(), now_seconds()?.into());
-        let sd_hash = self.key_binding_digest_hash();
         self.key_binding_jwt_payload
             .insert(KB_DIGEST_KEY.to_owned(), Value::String(sd_hash));
         crypto_provider::encode_jws(&header, &self.key_binding_jwt_payload, signer).await
@@ -500,6 +531,280 @@ impl SDJWTHolder {
         self.sd_jwt_engine
             .digest_algorithm
             .base64_hash(combined.as_bytes())
+    }
+}
+
+#[cfg(feature = "delegate")]
+impl SDJWTHolder {
+    /// Whether this Holder holds a delegation chain rather than a plain SD-JWT.
+    pub fn is_delegated(&self) -> bool {
+        self.sd_jwt_engine.delegation_chain.is_some()
+    }
+
+    /// The number of links in the held chain; 0 for a plain SD-JWT.
+    pub fn delegation_depth(&self) -> usize {
+        self.sd_jwt_engine
+            .delegation_chain
+            .as_ref()
+            .map_or(0, |chain| chain.links.len())
+    }
+
+    /// Appends a link signed with this Holder's Key Binding signer.
+    ///
+    /// Returns the compact dSD-JWT with the new link; the Holder itself is unchanged.
+    /// On re-delegation the previous link is first narrowed to the selected alternative,
+    /// see [`SDJWTHolder::select_delegate_alternative`].
+    /// The Key Binding signer must hold the key the preceding component binds in `cnf`;
+    /// the Holder cannot check this.
+    ///
+    /// # Arguments
+    /// * `delegate_payloads` - The Delegate Payload alternatives, JSON objects that either
+    ///   all carry `cnf` (the link can be delegated further) or none does. Each becomes an
+    ///   array-element Disclosure; a presentation discloses one of them.
+    /// * `aud` - The party delegated to, put in the link's `aud`.
+    /// * `nonce` - The link's `nonce`.
+    /// * `claims_to_disclose` - First delegation only: which Issuer Disclosures to forward,
+    ///   as in [`SDJWTHolder::create_presentation`]; `None` forwards every Issuer Disclosure the Holder has.
+    /// * `drop_disclosures` - Re-delegation only: Disclosures to remove from the chain. The
+    ///   last link's are always removable, an earlier component's only if the link after it
+    ///   binds with `issuer_jwt_hash`.
+    /// * `binding_mode` - How the new link binds to the component before it.
+    ///
+    /// # Errors
+    /// * `InvalidDelegatePayload` - If the alternatives are empty, more than [`crate::MAX_DELEGATE_ALTERNATIVES`], not objects, contain `_sd`
+    ///   or `...`, or disagree on having `cnf`
+    /// * `InvalidInput` - If there is no Key Binding signer, `aud` or `nonce` is empty, the
+    ///   serialization is not compact, the preceding component binds no key, the selected
+    ///   alternative is missing, or the Disclosure arguments do not fit the hop
+    /// * `ChainDepthLimitExceeded` - If the chain already has [`MAX_DELEGATION_DEPTH`] links
+    pub async fn delegate(
+        &mut self,
+        delegate_payloads: Vec<Value>,
+        aud: String,
+        nonce: String,
+        claims_to_disclose: Option<Map<String, Value>>,
+        drop_disclosures: Option<HashSet<String>>,
+        binding_mode: ChainBindingMode,
+    ) -> Result<String> {
+        if self.sd_jwt_engine.serialization_format != SDJWTSerializationFormat::Compact {
+            return Err(Error::InvalidInput(
+                "Delegation chains are only supported in compact serialization".to_string(),
+            ));
+        }
+        if aud.is_empty() || nonce.is_empty() {
+            return Err(Error::InvalidInput(
+                "A delegation link needs a non-empty `aud` and `nonce`".to_string(),
+            ));
+        }
+        let depth = self.delegation_depth() + 1;
+        if depth > MAX_DELEGATION_DEPTH {
+            return Err(Error::ChainDepthLimitExceeded(depth));
+        }
+        let signer = self.key_binding_signer.as_deref().ok_or_else(|| {
+            Error::InvalidInput("Delegation requires a Key Binding signer".to_string())
+        })?;
+
+        let mut chain = match self.sd_jwt_engine.delegation_chain.clone() {
+            None => {
+                if !delegate::binds_a_jwk(&Value::Object(self.sd_jwt_payload.clone())) {
+                    return Err(Error::InvalidInput(
+                        "The SD-JWT binds no key (`cnf.jwk`), so it cannot be delegated"
+                            .to_string(),
+                    ));
+                }
+                self.first_hop_chain(claims_to_disclose, drop_disclosures)?
+            }
+            Some(chain) => {
+                // The selection indexes the alternatives as received, before any drop.
+                let selected = chain
+                    .links
+                    .last()
+                    .map(|last| {
+                        delegate::disclosed_alternative_digest(last, self.selected_alternative)
+                    })
+                    .transpose()?;
+                let mut chain =
+                    Self::redelegated_chain(chain, claims_to_disclose, drop_disclosures)?;
+                if let (Some(last), Some(selected)) = (chain.links.last_mut(), selected) {
+                    if !delegate::link_binds_a_key(last)? {
+                        return Err(Error::InvalidInput(
+                            "The last link binds no key (`cnf`), so it cannot be delegated further"
+                                .to_string(),
+                        ));
+                    }
+                    delegate::narrow_to_digest(last, selected.as_deref())?;
+                    if !delegate::narrowed_alternative_binds_a_jwk(last)? {
+                        return Err(Error::InvalidInput(
+                            "The selected alternative binds no key (`cnf.jwk`), so it cannot be delegated further"
+                                .to_string(),
+                        ));
+                    }
+                }
+                delegate::ensure_narrowed(&chain.links)?;
+                chain
+            }
+        };
+        let (preceding_jwt, preceding_disclosures, algorithm) = match chain.links.last() {
+            None => (
+                &chain.issuer_jwt,
+                &chain.issuer_disclosures,
+                self.sd_jwt_engine.digest_algorithm,
+            ),
+            Some(link) => (
+                &link.jwt,
+                &link.disclosures,
+                delegate::component_digest_algorithm(&link.payload)?,
+            ),
+        };
+        let (binding_key, binding_hash) = match binding_mode {
+            ChainBindingMode::SdHash => (
+                KB_DIGEST_KEY,
+                delegate::compute_sd_hash(preceding_jwt, preceding_disclosures, algorithm),
+            ),
+            ChainBindingMode::IssuerJwtHash => (
+                ISSUER_JWT_HASH_KEY,
+                delegate::compute_issuer_jwt_hash(preceding_jwt, algorithm),
+            ),
+        };
+        let alternatives = delegate::link_alternatives(delegate_payloads, algorithm)?;
+
+        let mut payload = Map::new();
+        payload.insert(
+            DELEGATE_PAYLOAD_KEY.to_owned(),
+            Value::Array(alternatives.stubs),
+        );
+        payload.insert(DIGEST_ALG_KEY.to_owned(), algorithm.name().into());
+        payload.insert("iat".to_owned(), now_seconds()?.into());
+        payload.insert("aud".to_owned(), aud.into());
+        payload.insert("nonce".to_owned(), nonce.into());
+        payload.insert(binding_key.to_owned(), binding_hash.into());
+        let header =
+            crypto_provider::signer_protected_header(signer, Some(alternatives.typ.to_owned()))?;
+        let jwt = crypto_provider::encode_jws(&header, &payload, signer).await?;
+
+        chain.links.push(ChainLink {
+            jwt,
+            payload,
+            disclosures: alternatives.disclosures,
+        });
+        Ok(chain.serialize_compact())
+    }
+
+    /// Chooses which Delegate Payload alternative of the last link a presentation discloses.
+    ///
+    /// `index` counts only the alternatives the link discloses, in `delegate_payload` order,
+    /// the same index as in a Verifier's `delegation.delegate_payloads`; it is 0 until this is
+    /// called. An index the link does not have fails the presentation.
+    /// [`SDJWTHolder::delegate`] narrows the last link to the same alternative before re-delegating.
+    pub fn select_delegate_alternative(&mut self, index: usize) {
+        self.selected_alternative = index;
+    }
+
+    /// The chain a first delegation starts from: the Issuer JWT and the forwarded Disclosures.
+    fn first_hop_chain(
+        &self,
+        claims_to_disclose: Option<Map<String, Value>>,
+        drop_disclosures: Option<HashSet<String>>,
+    ) -> Result<DelegationChain> {
+        if drop_disclosures.is_some() {
+            return Err(Error::InvalidInput(
+                "`drop_disclosures` applies to re-delegation; use `claims_to_disclose`".to_string(),
+            ));
+        }
+        let issuer_disclosures = match claims_to_disclose {
+            None => self.sd_jwt_engine.input_disclosures.clone(),
+            Some(claims) => self.select_disclosures(&self.sd_jwt_payload, claims)?,
+        };
+        Ok(DelegationChain {
+            issuer_jwt: self.serialized_sd_jwt.clone(),
+            issuer_disclosures,
+            links: Vec::new(),
+            trailing_kb_jwt: None,
+        })
+    }
+
+    /// The held chain with `drop_disclosures` removed where no `sd_hash` binding covers them.
+    fn redelegated_chain(
+        mut chain: DelegationChain,
+        claims_to_disclose: Option<Map<String, Value>>,
+        drop_disclosures: Option<HashSet<String>>,
+    ) -> Result<DelegationChain> {
+        if claims_to_disclose.is_some() {
+            return Err(Error::InvalidInput(
+                "`claims_to_disclose` applies to the first delegation; use `drop_disclosures`"
+                    .to_string(),
+            ));
+        }
+        let drops = drop_disclosures.unwrap_or_default();
+        if drops.is_empty() {
+            return Ok(chain);
+        }
+        // Component n is the Issuer for 0 and link n-1 otherwise; link n binds it.
+        let bindings: Vec<Option<ChainBindingMode>> = chain
+            .links
+            .iter()
+            .map(delegate::link_binding_mode)
+            .collect();
+        let last = chain.links.len();
+        let mut dropped: HashSet<String> = HashSet::new();
+        let segments = std::iter::once(&mut chain.issuer_disclosures)
+            .chain(chain.links.iter_mut().map(|link| &mut link.disclosures));
+        for (component, disclosures) in segments.enumerate() {
+            let droppable = component == last
+                || bindings.get(component) == Some(&Some(ChainBindingMode::IssuerJwtHash));
+            for disclosure in disclosures.iter().filter(|d| drops.contains(*d)) {
+                if !droppable {
+                    return Err(Error::InvalidInput(format!(
+                        "Cannot drop a Disclosure of chain component {component}: the next link's `sd_hash` covers it"
+                    )));
+                }
+                dropped.insert(disclosure.clone());
+            }
+            disclosures.retain(|d| !drops.contains(d));
+        }
+        if dropped.len() != drops.len() {
+            return Err(Error::InvalidInput(
+                "`drop_disclosures` names a Disclosure that is not in the chain".to_string(),
+            ));
+        }
+        Ok(chain)
+    }
+
+    /// Presents the held chain with the selected alternative of its last link.
+    async fn create_chain_presentation(
+        &mut self,
+        nonce: Option<String>,
+        aud: Option<String>,
+    ) -> Result<String> {
+        let mut chain = self
+            .sd_jwt_engine
+            .delegation_chain
+            .clone()
+            .ok_or_else(|| Error::InvalidState("No delegation chain".to_string()))?;
+        let last = chain
+            .links
+            .last_mut()
+            .ok_or_else(|| Error::InvalidState("The delegation chain has no link".to_string()))?;
+        delegate::narrow_to_alternative(last, self.selected_alternative)?;
+        let key_binding = match (nonce, aud) {
+            (Some(nonce), Some(aud)) if delegate::link_binds_a_key(last)? => {
+                let algorithm = delegate::component_digest_algorithm(&last.payload)?;
+                let sd_hash = delegate::compute_sd_hash(&last.jwt, &last.disclosures, algorithm);
+                Some((nonce, aud, sd_hash))
+            }
+            (Some(_), Some(_)) => {
+                return Err(Error::InvalidInput(
+                    "The last link binds no key (`cnf`), so no final KB-JWT can follow it"
+                        .to_string(),
+                ))
+            }
+            _ => None,
+        };
+        delegate::ensure_narrowed(&chain.links)?;
+        if let Some((nonce, aud, sd_hash)) = key_binding {
+            chain.trailing_kb_jwt = Some(self.sign_key_binding_jwt(nonce, aud, sd_hash).await?);
+        }
+        Ok(chain.serialize_compact())
     }
 }
 

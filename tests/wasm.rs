@@ -235,3 +235,81 @@ fn sync_api_runs_without_a_runtime() {
     .unwrap();
     assert_eq!(verified.verified_claims["sub"], "user-1");
 }
+
+#[cfg(feature = "delegate")]
+#[wasm_bindgen_test]
+async fn delegation_round_trips() {
+    use crate::utils::fixtures::{ISSUER_KEY_2, ISSUER_PUBLIC_KEY_2};
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    use sd_jwt_rs::ChainBindingMode;
+
+    // The public JWK of a P-256 SPKI PEM: its last 64 bytes are `x` and `y`.
+    let body: String = ISSUER_PUBLIC_KEY_2
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    let der = STANDARD.decode(body).unwrap();
+    let point = &der[der.len() - 64..];
+    let delegate_jwk = json!({
+        "kty": "EC",
+        "crv": "P-256",
+        "x": URL_SAFE_NO_PAD.encode(&point[..32]),
+        "y": URL_SAFE_NO_PAD.encode(&point[32..]),
+    });
+
+    let claims = claims(1883000000);
+    let sd_jwt = issue(Box::new(builtin_signer(ISSUER_KEY)), claims).await;
+    let mut holder = SDJWTHolder::new(
+        Box::new(builtin_verifier()),
+        Some(Box::new(builtin_signer(HOLDER_KEY))),
+        sd_jwt,
+        SDJWTSerializationFormat::Compact,
+    )
+    .await
+    .unwrap();
+    let chain = holder
+        .delegate(
+            vec![json!({"scope": "read", "cnf": {"jwk": delegate_jwk}})],
+            "https://delegate.example.org".to_owned(),
+            "link-nonce-1".to_owned(),
+            None,
+            None,
+            ChainBindingMode::SdHash,
+        )
+        .await
+        .unwrap();
+
+    let presentation = SDJWTHolder::new(
+        Box::new(builtin_verifier()),
+        Some(Box::new(builtin_signer(ISSUER_KEY_2))),
+        chain,
+        SDJWTSerializationFormat::Compact,
+    )
+    .await
+    .unwrap()
+    .create_presentation(
+        serde_json::Map::new(),
+        Some(NONCE.to_owned()),
+        Some(AUD.to_owned()),
+    )
+    .await
+    .unwrap();
+
+    let verified = SDJWTVerifier::new_with_options(
+        Box::new(builtin_verifier()),
+        presentation,
+        Some(AUD.to_owned()),
+        Some(NONCE.to_owned()),
+        SDJWTSerializationFormat::Compact,
+        sd_jwt_rs::SDJWTVerifierOptions::default().with_delegation(true),
+    )
+    .await
+    .unwrap();
+    let delegation = verified.delegation.unwrap();
+    assert_eq!(delegation.delegate_payloads.len(), 1);
+    assert_eq!(delegation.delegate_payloads[0][0]["scope"], "read");
+    assert_eq!(delegation.cnfs.len(), 1);
+    assert_eq!(verified.verified_claims["sub"], "user-1");
+    assert!(verified.verified_claims.get("scope").is_none());
+}

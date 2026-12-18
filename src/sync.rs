@@ -13,10 +13,14 @@ use crate::error::{Error, Result};
 use crate::issuer::ClaimsForSelectiveDisclosureStrategy;
 use crate::utils::{MaybeSend, MaybeSync};
 use crate::verifier::SDJWTVerifierOptions;
+#[cfg(feature = "delegate")]
+use crate::ChainBindingMode;
 use crate::{SDJWTSerializationFormat, SDJWTSignaturePolicy};
 use async_trait::async_trait;
 use jsonwebtoken::jwk::Jwk;
 use serde_json::{Map, Value};
+#[cfg(feature = "delegate")]
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
@@ -249,10 +253,85 @@ impl SDJWTHolder {
     }
 }
 
+#[cfg(feature = "delegate")]
+impl SDJWTHolder {
+    /// See [crate::SDJWTHolder::is_delegated].
+    pub fn is_delegated(&self) -> bool {
+        self.0.is_delegated()
+    }
+
+    /// See [crate::SDJWTHolder::delegation_depth].
+    pub fn delegation_depth(&self) -> usize {
+        self.0.delegation_depth()
+    }
+
+    /// See [crate::SDJWTHolder::delegate].
+    pub fn delegate(
+        &mut self,
+        delegate_payloads: Vec<Value>,
+        aud: String,
+        nonce: String,
+        claims_to_disclose: Option<Map<String, Value>>,
+        drop_disclosures: Option<HashSet<String>>,
+        binding_mode: ChainBindingMode,
+    ) -> Result<String> {
+        run_ready(self.0.delegate(
+            delegate_payloads,
+            aud,
+            nonce,
+            claims_to_disclose,
+            drop_disclosures,
+            binding_mode,
+        ))?
+    }
+
+    /// See [crate::SDJWTHolder::select_delegate_alternative].
+    pub fn select_delegate_alternative(&mut self, index: usize) {
+        self.0.select_delegate_alternative(index)
+    }
+}
+
 /// [crate::SDJWTVerifier] for a synchronous signature verifier.
 #[non_exhaustive]
 pub struct SDJWTVerifier {
+    /// See [crate::SDJWTVerifier::verified_claims].
     pub verified_claims: Value,
+    /// See [crate::SDJWTVerifier::delegation].
+    #[cfg(feature = "delegate")]
+    pub delegation: Option<crate::SDJWTVerifiedDelegation>,
+}
+
+impl SDJWTVerifier {
+    fn from_inner(inner: crate::SDJWTVerifier) -> Self {
+        Self {
+            verified_claims: inner.verified_claims,
+            #[cfg(feature = "delegate")]
+            delegation: inner.delegation,
+        }
+    }
+}
+
+#[cfg(feature = "delegate")]
+impl SDJWTVerifier {
+    /// See [crate::SDJWTVerifier::verify_delegation].
+    pub fn verify_delegation(
+        signature_verifier: Box<dyn SDJWTSignatureVerifier>,
+        dsd_jwt: String,
+        expected_aud: Option<String>,
+        expected_nonce: Option<String>,
+        serialization_format: SDJWTSerializationFormat,
+        options: SDJWTVerifierOptions,
+    ) -> Result<Self> {
+        run_ready(crate::SDJWTVerifier::verify_delegation(
+            async_verifier(signature_verifier),
+            dsd_jwt,
+            expected_aud,
+            expected_nonce,
+            serialization_format,
+            options,
+        ))?
+        .map(Self::from_inner)
+    }
 }
 
 impl SDJWTVerifier {
@@ -291,9 +370,7 @@ impl SDJWTVerifier {
             serialization_format,
             options,
         ))??;
-        Ok(Self {
-            verified_claims: inner.verified_claims,
-        })
+        Ok(Self::from_inner(inner))
     }
 }
 

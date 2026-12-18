@@ -369,3 +369,71 @@ fn verifier_options_carry_the_kb_iat_window() {
     ));
     assert_err_contains(verify(&[K1], presentation, COMPACT, zero_age), "too old");
 }
+
+#[cfg(feature = "delegate")]
+#[test]
+fn sync_delegation_round_trips() {
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    use sd_jwt_rs::ChainBindingMode;
+
+    // The public JWK of a P-256 SPKI PEM: its last 64 bytes are `x` and `y`.
+    let body: String = ISSUER_PUBLIC_KEY_2
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    let der = STANDARD.decode(body).unwrap();
+    let point = &der[der.len() - 64..];
+    let delegate_jwk = json!({
+        "kty": "EC",
+        "crv": "P-256",
+        "x": URL_SAFE_NO_PAD.encode(&point[..32]),
+        "y": URL_SAFE_NO_PAD.encode(&point[32..]),
+    });
+
+    let mut holder = SDJWTHolder::new(
+        verifier(&[K1]),
+        Some(signer(HOLDER_KEY, None)),
+        issued_by_k1(COMPACT),
+        COMPACT,
+    )
+    .unwrap();
+    let chain = holder
+        .delegate(
+            vec![json!({"scope": "read", "cnf": {"jwk": delegate_jwk}})],
+            "https://delegate.example.org".to_owned(),
+            "link-nonce-1".to_owned(),
+            None,
+            None,
+            ChainBindingMode::SdHash,
+        )
+        .unwrap();
+
+    let mut delegate_holder = SDJWTHolder::new(
+        verifier(&[K1]),
+        Some(signer(ISSUER_KEY_2, None)),
+        chain,
+        COMPACT,
+    )
+    .unwrap();
+    assert!(delegate_holder.is_delegated());
+    let presentation = delegate_holder
+        .create_presentation(Map::new(), Some(NONCE.to_owned()), Some(AUD.to_owned()))
+        .unwrap();
+
+    let verified = SDJWTVerifier::new_with_options(
+        verifier(&[K1]),
+        presentation,
+        Some(AUD.to_owned()),
+        Some(NONCE.to_owned()),
+        COMPACT,
+        SDJWTVerifierOptions::default().with_delegation(true),
+    )
+    .unwrap();
+    let delegation = verified.delegation.unwrap();
+    assert_eq!(delegation.delegate_payloads.len(), 1);
+    assert_eq!(delegation.delegate_payloads[0][0]["scope"], "read");
+    assert_eq!(delegation.cnfs.len(), 1);
+    assert_eq!(verified.verified_claims["given_name"], "John");
+    assert!(verified.verified_claims.get("scope").is_none());
+}

@@ -7,6 +7,8 @@ use crate::error::Result;
 use crate::{SDJWTSerializationFormat, SDJWTSignaturePolicy};
 use log::debug;
 use serde_json::{Map, Value};
+#[cfg(feature = "delegate")]
+use std::collections::HashSet;
 use std::ops::Add;
 use std::option::Option;
 use std::string::String;
@@ -15,10 +17,18 @@ use std::vec::Vec;
 
 use crate::crypto_provider::{SDJWTKeyRequest, SDJWTSignatureRole, SDJWTSignatureVerifier};
 use crate::utils::{now_seconds, numeric_date};
+#[cfg(feature = "delegate")]
+use crate::{
+    delegate::{self, DelegationChain},
+    ProtectedHeader, SDJWTDigestAlgorithm, CLOCK_SKEW_LEEWAY_SECONDS, ISSUER_JWT_HASH_KEY,
+    KB_SD_JWT_KB_TYP_HEADER, KB_SD_JWT_TYP_HEADER,
+};
 use crate::{
     SDJWTCommon, CNF_KEY, COMBINED_SERIALIZATION_FORMAT_SEPARATOR, DIGEST_ALG_KEY, JWK_KEY,
     KB_DIGEST_KEY, KB_JWT_TYP_HEADER, SD_DIGESTS_KEY, SD_LIST_PREFIX,
 };
+#[cfg(feature = "delegate")]
+use jsonwebtoken::jwk::Jwk;
 
 /// RFC 7519 `aud` matching: the token's `aud` may be a single string or an
 /// array of strings, and matches when `expected` is that string or a member.
@@ -73,6 +83,9 @@ pub struct SDJWTVerifierOptions {
     pub signature_policy: SDJWTSignaturePolicy,
     /// The acceptable window for the Key Binding JWT's `iat`.
     pub kb_iat_window: KbJwtIatWindow,
+    /// Whether a Delegate SD-JWT is verified as a chain; when `false` (the default) it is rejected.
+    #[cfg(feature = "delegate")]
+    pub accept_delegation: bool,
 }
 
 impl SDJWTVerifierOptions {
@@ -83,6 +96,13 @@ impl SDJWTVerifierOptions {
 
     pub fn with_kb_iat_window(mut self, kb_iat_window: KbJwtIatWindow) -> Self {
         self.kb_iat_window = kb_iat_window;
+        self
+    }
+
+    /// Accept a Delegate SD-JWT, whose Delegate Payloads and bound keys are then in `delegation`.
+    #[cfg(feature = "delegate")]
+    pub fn with_delegation(mut self, accept: bool) -> Self {
+        self.accept_delegation = accept;
         self
     }
 }
@@ -105,15 +125,42 @@ fn check_kb_jwt_iat(iat: f64, now: u64, window: &KbJwtIatWindow) -> Result<()> {
     Ok(())
 }
 
+/// What a verified delegation chain contained; the Delegate Payloads are not merged into `verified_claims`.
+#[cfg(feature = "delegate")]
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SDJWTVerifiedDelegation {
+    /// One entry per link, in order: its disclosed Delegate Payload alternative(s); only the last may have several.
+    pub delegate_payloads: Vec<Vec<Map<String, Value>>>,
+    /// One entry per link, aligned with `delegate_payloads`: the key(s) its resolved alternative(s) bind, empty for a terminal link.
+    pub cnfs: Vec<Vec<Jwk>>,
+}
+
 pub struct SDJWTVerifier {
     sd_jwt_engine: SDJWTCommon,
 
     sd_jwt_payload: Map<String, Value>,
     holder_public_key_payload: Option<Map<String, Value>>,
     duplicate_hash_check: Vec<String>,
+    /// The Issuer's disclosed claims; for a chain, `cnf` here is the original Holder's key, not the presenter's, and what each Delegate Holder was delegated is in `delegation`.
     pub verified_claims: Value,
+    /// The verified chain when the input was a Delegate SD-JWT, `None` otherwise.
+    #[cfg(feature = "delegate")]
+    pub delegation: Option<SDJWTVerifiedDelegation>,
 
     signature_verifier: Box<dyn SDJWTSignatureVerifier>,
+}
+
+/// A Key Binding JWT to check, the key it must be signed with, and what it must contain.
+struct KeyBindingCheck<'a> {
+    key_binding_jwt: &'a str,
+    jwk_json: String,
+    sd_hash: String,
+    expected_aud: String,
+    expected_nonce: String,
+    kb_iat_window: &'a KbJwtIatWindow,
+    /// Also pass the JWT header's key parameters to the signature verifier.
+    header_key_hints: bool,
 }
 
 impl SDJWTVerifier {
@@ -132,6 +179,8 @@ impl SDJWTVerifier {
     /// Every Issuer signature present must verify, so for a multi-signature
     /// (General JSON) SD-JWT the signature verifier must know every signer's key;
     /// use [SDJWTVerifier::new_with_options] to accept fewer.
+    ///
+    /// Without `expected_aud`/`expected_nonce`, a final KB-JWT, if present, is not verified, for chains as for a plain SD-JWT+KB.
     pub async fn new(
         signature_verifier: Box<dyn SDJWTSignatureVerifier>,
         sd_jwt_presentation: String,
@@ -158,6 +207,13 @@ impl SDJWTVerifier {
     /// * `options` - Verification settings, see [SDJWTVerifierOptions].
     ///
     /// The other arguments are those of [SDJWTVerifier::new].
+    ///
+    /// With the `delegate` feature and `SDJWTVerifierOptions::with_delegation(true)`,
+    /// a Compact Delegate SD-JWT is verified as a chain (without it, it is
+    /// rejected): every link, exactly one Delegate Payload alternative per link,
+    /// and, when `expected_aud`/`expected_nonce` are given, the final KB-JWT,
+    /// which is then required. The Delegate Payloads are in `delegation`;
+    /// `verified_claims` holds the Issuer's claims only.
     pub async fn new_with_options(
         signature_verifier: Box<dyn SDJWTSignatureVerifier>,
         sd_jwt_presentation: String,
@@ -166,12 +222,96 @@ impl SDJWTVerifier {
         serialization_format: SDJWTSerializationFormat,
         options: SDJWTVerifierOptions,
     ) -> Result<Self> {
+        Self::require_aud_nonce_pair(&expected_aud, &expected_nonce)?;
+        let mut verifier = Self::parse(
+            signature_verifier,
+            sd_jwt_presentation,
+            serialization_format,
+        )?;
+        let key_binding = expected_aud.zip(expected_nonce);
+        #[cfg(feature = "delegate")]
+        if let Some(chain) = verifier.sd_jwt_engine.delegation_chain.take() {
+            if !options.accept_delegation {
+                return Err(Error::InvalidInput(
+                    "Delegate SD-JWT is not accepted; enable it in SDJWTVerifierOptions"
+                        .to_string(),
+                ));
+            }
+            verifier
+                .verify_chain(chain, false, key_binding, &options)
+                .await?;
+            return Ok(verifier);
+        }
+        verifier.verify_issuer_component(&options).await?;
+        if let Some((expected_aud, expected_nonce)) = key_binding {
+            verifier
+                .verify_key_binding_jwt(expected_aud, expected_nonce, &options.kb_iat_window)
+                .await?;
+        }
+
+        Ok(verifier)
+    }
+
+    /// Validates a delegation chain a Delegate Holder received, before it
+    /// narrows the last link to one alternative or delegates further.
+    ///
+    /// Every link is verified as by [SDJWTVerifier::new_with_options], but the
+    /// last link may still disclose several Delegate Payload alternatives;
+    /// every earlier link must disclose exactly one.
+    /// `expected_aud`/`expected_nonce` (both or neither) are compared with the
+    /// last link's `aud` and `nonce`. Input that is not a chain, or that ends
+    /// in a KB-JWT, is rejected. `verified_claims` holds the Issuer's claims
+    /// only; the Delegate Payloads are in `delegation`.
+    #[cfg(feature = "delegate")]
+    pub async fn verify_delegation(
+        signature_verifier: Box<dyn SDJWTSignatureVerifier>,
+        dsd_jwt: String,
+        expected_aud: Option<String>,
+        expected_nonce: Option<String>,
+        serialization_format: SDJWTSerializationFormat,
+        options: SDJWTVerifierOptions,
+    ) -> Result<Self> {
+        Self::require_aud_nonce_pair(&expected_aud, &expected_nonce)?;
+        if serialization_format != SDJWTSerializationFormat::Compact {
+            return Err(Error::InvalidInput(
+                delegate::JSON_CHAIN_UNSUPPORTED.to_string(),
+            ));
+        }
+        let mut verifier = Self::parse(signature_verifier, dsd_jwt, serialization_format)?;
+        let chain = verifier
+            .sd_jwt_engine
+            .delegation_chain
+            .take()
+            .ok_or_else(|| Error::InvalidInput("Not a Delegate SD-JWT".to_string()))?;
+        if chain.trailing_kb_jwt.is_some() {
+            return Err(Error::InvalidInput(
+                "A received delegation must not end with a Key Binding JWT".to_string(),
+            ));
+        }
+        verifier
+            .verify_chain(chain, true, expected_aud.zip(expected_nonce), &options)
+            .await?;
+        Ok(verifier)
+    }
+
+    fn require_aud_nonce_pair(
+        expected_aud: &Option<String>,
+        expected_nonce: &Option<String>,
+    ) -> Result<()> {
         if expected_aud.is_some() != expected_nonce.is_some() {
             return Err(Error::InvalidInput(
                 "Either both expected_aud and expected_nonce must be provided or both must be None"
                     .to_string(),
             ));
         }
+        Ok(())
+    }
+
+    fn parse(
+        signature_verifier: Box<dyn SDJWTSignatureVerifier>,
+        input: String,
+        serialization_format: SDJWTSerializationFormat,
+    ) -> Result<Self> {
         let mut verifier = SDJWTVerifier {
             sd_jwt_payload: serde_json::Map::new(),
             holder_public_key_payload: None,
@@ -182,34 +322,172 @@ impl SDJWTVerifier {
                 ..Default::default()
             },
             verified_claims: Value::Null,
+            #[cfg(feature = "delegate")]
+            delegation: None,
         };
+        verifier.sd_jwt_engine.parse_sd_jwt(input)?;
+        Ok(verifier)
+    }
 
-        verifier.sd_jwt_engine.parse_sd_jwt(sd_jwt_presentation)?;
-        verifier.sd_jwt_payload = verifier
+    /// Verifies the Issuer-signed JWT and unpacks it with the parsed Disclosures.
+    async fn verify_issuer_component(&mut self, options: &SDJWTVerifierOptions) -> Result<()> {
+        self.sd_jwt_payload = self
             .sd_jwt_engine
-            .process_issuer_jwt(
-                verifier.signature_verifier.as_ref(),
-                options.signature_policy,
-            )
+            .process_issuer_jwt(self.signature_verifier.as_ref(), options.signature_policy)
             .await?;
-        verifier
-            .sd_jwt_engine
-            .set_digest_algorithm(&verifier.sd_jwt_payload)?;
-        verifier.sd_jwt_engine.create_hash_mappings()?;
-        verifier.holder_public_key_payload = verifier
+        self.sd_jwt_engine
+            .set_digest_algorithm(&self.sd_jwt_payload)?;
+        self.sd_jwt_engine.create_hash_mappings()?;
+        self.holder_public_key_payload = self
             .sd_jwt_payload
             .get(CNF_KEY)
             .and_then(Value::as_object)
             .cloned();
-        verifier.verified_claims = verifier.extract_sd_claims()?;
+        self.verified_claims = self.extract_sd_claims()?;
+        Ok(())
+    }
 
-        if let (Some(expected_aud), Some(expected_nonce)) = (expected_aud, expected_nonce) {
-            verifier
-                .verify_key_binding_jwt(expected_aud, expected_nonce, &options.kb_iat_window)
+    /// Verifies the Issuer component and every link of `chain`; `open` allows several alternatives per link.
+    #[cfg(feature = "delegate")]
+    async fn verify_chain(
+        &mut self,
+        chain: DelegationChain,
+        open: bool,
+        key_binding: Option<(String, String)>,
+        options: &SDJWTVerifierOptions,
+    ) -> Result<()> {
+        self.verify_issuer_component(options).await?;
+
+        let now = now_seconds()?;
+        let mut preceding = PrecedingComponent {
+            jwt: &chain.issuer_jwt,
+            disclosures: &chain.issuer_disclosures,
+            algorithm: self.sd_jwt_engine.digest_algorithm,
+            keys: self
+                .holder_public_key_payload
+                .as_ref()
+                .and_then(|cnf| cnf.get(JWK_KEY))
+                .map(|jwk| vec![jwk.to_string()])
+                .unwrap_or_default(),
+        };
+        let mut delegation = SDJWTVerifiedDelegation::default();
+        // A digest may appear in one component only.
+        let mut seen_digests: HashSet<String> = self.duplicate_hash_check.iter().cloned().collect();
+        let mut last_claims = Map::new();
+        for (n, link) in chain.links.iter().enumerate() {
+            let terminal_allowed = n + 1 == chain.links.len() && chain.trailing_kb_jwt.is_none();
+            let (header, claims) = self
+                .verify_link_signature(n, &link.jwt, &preceding.keys)
                 .await?;
+            let delegable = check_link_typ(n, header.typ(), terminal_allowed)?;
+            let algorithm = delegate::component_digest_algorithm(&claims)?;
+            check_link_claims(n, &claims, now)?;
+            check_link_binding(n, &claims, &preceding)?;
+            let alternatives = delegate::resolve_alternatives(
+                n,
+                &claims,
+                &link.disclosures,
+                algorithm,
+                open && n + 1 == chain.links.len(),
+                &mut seen_digests,
+            )?;
+            check_chain_validity(n, &claims, now)?;
+            for alternative in &alternatives {
+                check_chain_validity(n, alternative, now)?;
+            }
+            let keys = bound_keys(n, delegable, &alternatives)?;
+
+            delegation.delegate_payloads.push(alternatives);
+            let (jwks, key_jsons): (Vec<Jwk>, Vec<String>) = keys.into_iter().unzip();
+            delegation.cnfs.push(jwks);
+            preceding = PrecedingComponent {
+                jwt: &link.jwt,
+                disclosures: &link.disclosures,
+                algorithm,
+                keys: key_jsons,
+            };
+            last_claims = claims;
         }
 
-        Ok(verifier)
+        if let Some((expected_aud, expected_nonce)) = key_binding {
+            if open {
+                // A received chain is addressed to its Delegate Holder by the last link.
+                if last_claims.get("aud") != Some(&Value::String(expected_aud))
+                    || last_claims.get("nonce") != Some(&Value::String(expected_nonce))
+                {
+                    return Err(Error::InvalidInput(
+                        "The last chain link's `aud` or `nonce` is not the expected one"
+                            .to_string(),
+                    ));
+                }
+            } else {
+                let key_binding_jwt = chain.trailing_kb_jwt.as_deref().ok_or_else(|| {
+                    Error::InvalidInput(
+                        "Key Binding is expected, but the chain has no final KB-JWT".to_string(),
+                    )
+                })?;
+                let [jwk_json] = preceding.keys.as_slice() else {
+                    return Err(Error::InvalidInput(
+                        "The last chain link binds no single key for the final KB-JWT".to_string(),
+                    ));
+                };
+                let sd_hash = delegate::compute_sd_hash(
+                    preceding.jwt,
+                    preceding.disclosures,
+                    preceding.algorithm,
+                );
+                self.check_key_binding_jwt(KeyBindingCheck {
+                    key_binding_jwt,
+                    jwk_json: jwk_json.clone(),
+                    sd_hash,
+                    expected_aud,
+                    expected_nonce,
+                    kb_iat_window: &options.kb_iat_window,
+                    header_key_hints: false,
+                })
+                .await?;
+            }
+        }
+
+        self.delegation = Some(delegation);
+        Ok(())
+    }
+
+    /// Verifies a link's signature with a key the preceding component binds; its header selects none.
+    #[cfg(feature = "delegate")]
+    async fn verify_link_signature(
+        &self,
+        n: usize,
+        jwt: &str,
+        keys: &[String],
+    ) -> Result<(ProtectedHeader, Map<String, Value>)> {
+        let failed = |reason: String| Error::ChainSignatureFailed { link: n, reason };
+        let header = SDJWTCommon::parse_protected_header(jwt).map_err(|e| failed(e.to_string()))?;
+        if keys.is_empty() {
+            return Err(failed("the preceding component binds no key".to_string()));
+        }
+        let mut reasons = Vec::with_capacity(keys.len());
+        for key in keys {
+            let request = SDJWTKeyRequest {
+                role: SDJWTSignatureRole::KeyBindingJwt,
+                iss: None,
+                kid: None,
+                alg: header.alg().to_owned(),
+                x5c: None,
+                jwk: Some(key.clone()),
+                jku: None,
+                x5u: None,
+                x5t: None,
+                x5t_s256: None,
+            };
+            match SDJWTCommon::verify_compact_jws(jwt, &request, self.signature_verifier.as_ref())
+                .await
+            {
+                Ok(claims) => return Ok((header, claims)),
+                Err(e) => reasons.push(e.to_string()),
+            }
+        }
+        Err(failed(reasons.join("; ")))
     }
 
     async fn verify_key_binding_jwt(
@@ -241,21 +519,50 @@ impl SDJWTVerifier {
             .ok_or(Error::InvalidState(
                 "Cannot take Key Binding JWK from String".to_string(),
             ))?;
+        let sd_hash = self.key_binding_digest_hash()?;
+        self.check_key_binding_jwt(KeyBindingCheck {
+            key_binding_jwt,
+            jwk_json,
+            sd_hash,
+            expected_aud,
+            expected_nonce,
+            kb_iat_window,
+            header_key_hints: true,
+        })
+        .await
+    }
+
+    /// Checks a Key Binding JWT as `check` describes.
+    async fn check_key_binding_jwt(&self, check: KeyBindingCheck<'_>) -> Result<()> {
+        let KeyBindingCheck {
+            key_binding_jwt,
+            jwk_json,
+            sd_hash,
+            expected_aud,
+            expected_nonce,
+            kb_iat_window,
+            header_key_hints,
+        } = check;
         let header = SDJWTCommon::parse_protected_header(key_binding_jwt)?;
         if header.typ() != Some(KB_JWT_TYP_HEADER) {
             return Err(Error::InvalidInput("Invalid header type".to_string()));
         }
+        let hint = |value: Option<&str>| value.filter(|_| header_key_hints).map(str::to_owned);
         let request = SDJWTKeyRequest {
             role: SDJWTSignatureRole::KeyBindingJwt,
             iss: None,
-            kid: header.kid().map(str::to_owned),
+            kid: hint(header.kid()),
             alg: header.alg().to_owned(),
-            x5c: header.x5c_der()?,
+            x5c: if header_key_hints {
+                header.x5c_der()?
+            } else {
+                None
+            },
             jwk: Some(jwk_json),
-            jku: header.jku().map(str::to_owned),
-            x5u: header.x5u().map(str::to_owned),
-            x5t: header.x5t().map(str::to_owned),
-            x5t_s256: header.x5t_s256().map(str::to_owned),
+            jku: hint(header.jku()),
+            x5u: hint(header.x5u()),
+            x5t: hint(header.x5t()),
+            x5t_s256: hint(header.x5t_s256()),
         };
         let claims = SDJWTCommon::verify_compact_jws(
             key_binding_jwt,
@@ -278,7 +585,6 @@ impl SDJWTVerifier {
             Error::InvalidInput("Missing required `iat` claim in KB-JWT".to_string())
         })?;
         check_kb_jwt_iat(iat, now_seconds()?, kb_iat_window)?;
-        let sd_hash = self.key_binding_digest_hash()?;
         if claims.get(KB_DIGEST_KEY) != Some(&Value::String(sd_hash)) {
             return Err(Error::InvalidInput("Invalid digest in KB-JWT".to_string()));
         }
@@ -500,6 +806,135 @@ impl SDJWTVerifier {
 
         Ok(None)
     }
+}
+
+/// The component a chain link binds to: the Issuer-signed JWT or the previous link.
+#[cfg(feature = "delegate")]
+struct PrecedingComponent<'a> {
+    jwt: &'a str,
+    disclosures: &'a [String],
+    algorithm: SDJWTDigestAlgorithm,
+    /// The `cnf.jwk` of each of its disclosed alternatives, as JSON.
+    keys: Vec<String>,
+}
+
+/// Whether link `n` may be delegated further; a terminal `typ` is allowed only on a last link without a final KB-JWT.
+#[cfg(feature = "delegate")]
+fn check_link_typ(n: usize, typ: Option<&str>, terminal_allowed: bool) -> Result<bool> {
+    match typ {
+        Some(KB_SD_JWT_KB_TYP_HEADER) => Ok(true),
+        Some(KB_SD_JWT_TYP_HEADER) if terminal_allowed => Ok(false),
+        found => Err(Error::ChainTypMismatch {
+            link: n,
+            found: found.map(str::to_owned),
+            expected: if terminal_allowed {
+                "kb+sd-jwt or kb-sd-jwt+kb"
+            } else {
+                KB_SD_JWT_KB_TYP_HEADER
+            },
+        }),
+    }
+}
+
+/// A link carries `iat` (not in the future, any age), `aud` and `nonce`, as a KB-JWT does.
+#[cfg(feature = "delegate")]
+fn check_link_claims(n: usize, claims: &Map<String, Value>, now: u64) -> Result<()> {
+    let iat = numeric_date(claims, "iat")?
+        .ok_or_else(|| Error::InvalidInput(format!("Chain link {n} has no `iat`")))?;
+    if iat > now.saturating_add(CLOCK_SKEW_LEEWAY_SECONDS) as f64 {
+        return Err(Error::InvalidInput(format!(
+            "Chain link {n} `iat` is in the future"
+        )));
+    }
+    for name in ["aud", "nonce"] {
+        if !matches!(claims.get(name), Some(Value::String(_))) {
+            return Err(Error::InvalidInput(format!(
+                "Chain link {n} must carry `{name}` as a string"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `sd_hash` when present, else `issuer_jwt_hash`, over the preceding component with its `_sd_alg`.
+#[cfg(feature = "delegate")]
+fn check_link_binding(
+    n: usize,
+    claims: &Map<String, Value>,
+    preceding: &PrecedingComponent<'_>,
+) -> Result<()> {
+    let (claimed, expected) = match (claims.get(KB_DIGEST_KEY), claims.get(ISSUER_JWT_HASH_KEY)) {
+        (Some(claimed), _) => (
+            claimed,
+            delegate::compute_sd_hash(preceding.jwt, preceding.disclosures, preceding.algorithm),
+        ),
+        (None, Some(claimed)) => (
+            claimed,
+            delegate::compute_issuer_jwt_hash(preceding.jwt, preceding.algorithm),
+        ),
+        (None, None) => return Err(Error::MissingChainBinding { link: n }),
+    };
+    if claimed.as_str() != Some(expected.as_str()) {
+        return Err(Error::InvalidChainBinding { link: n });
+    }
+    Ok(())
+}
+
+/// `exp` and `nbf` of a link or one of its alternatives, with the clock-skew leeway.
+#[cfg(feature = "delegate")]
+fn check_chain_validity(n: usize, payload: &Map<String, Value>, now: u64) -> Result<()> {
+    if let Some(exp) = numeric_date(payload, "exp")? {
+        if exp < now.saturating_sub(CLOCK_SKEW_LEEWAY_SECONDS) as f64 {
+            return Err(Error::ChainExpired {
+                component: format!("chain link {n}"),
+                exp,
+            });
+        }
+    }
+    if let Some(nbf) = numeric_date(payload, "nbf")? {
+        if nbf > now.saturating_add(CLOCK_SKEW_LEEWAY_SECONDS) as f64 {
+            return Err(Error::ChainNotYetValid {
+                component: format!("chain link {n}"),
+                nbf,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The `cnf.jwk` each alternative of a delegable link binds; a terminal link's alternatives bind none.
+#[cfg(feature = "delegate")]
+fn bound_keys(
+    n: usize,
+    delegable: bool,
+    alternatives: &[Map<String, Value>],
+) -> Result<Vec<(Jwk, String)>> {
+    let mut keys = Vec::new();
+    for alternative in alternatives {
+        let cnf = alternative.get(CNF_KEY);
+        if !delegable {
+            if cnf.is_some() {
+                return Err(Error::InvalidDelegatePayload(format!(
+                    "chain link {n} has `typ` {KB_SD_JWT_TYP_HEADER} but an alternative has `cnf`"
+                )));
+            }
+            continue;
+        }
+        let jwk = cnf
+            .and_then(Value::as_object)
+            .and_then(|cnf| cnf.get(JWK_KEY))
+            .filter(|jwk| jwk.is_object())
+            .ok_or_else(|| {
+                Error::InvalidDelegatePayload(format!(
+                    "chain link {n} has `typ` {KB_SD_JWT_KB_TYP_HEADER} but an alternative has no `cnf.jwk`"
+                ))
+            })?;
+        let parsed: Jwk = serde_json::from_value(jwk.clone()).map_err(|e| {
+            Error::InvalidDelegatePayload(format!("chain link {n}: `cnf.jwk`: {e}"))
+        })?;
+        keys.push((parsed, jwk.to_string()));
+    }
+    Ok(keys)
 }
 
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]

@@ -259,6 +259,90 @@ The wasm tests run under Node.js with
 wasm-pack test --node -- --test wasm
 ```
 
+### Delegate SD-JWT
+
+A Holder can delegate a credential to a Delegate Holder by appending a link,
+a JWT signed with the Holder's key that carries one or more Delegate
+Payloads. A Delegate Holder whose payload binds a key (`cnf`) can delegate
+again, so a chain can have several hops; the last Delegate Holder presents
+the chain to a Verifier. This is behind the `delegate` feature and follows
+[draft-ietf-oauth-delegate-sd-jwt-00](https://datatracker.ietf.org/doc/draft-ietf-oauth-delegate-sd-jwt/);
+it will change with the draft.
+
+```rust
+async fn delegate_present_verify() -> Result<()> {
+    // The Holder's Key Binding signer signs the link.
+    let mut holder = SDJWTHolder::new(issuer_verifier, Some(holder_signer), sd_jwt, SDJWTSerializationFormat::Compact).await?;
+    let payload = json!({"scope": "purchase", "cnf": {"jwk": delegate_jwk}});
+    let chain = holder.delegate(vec![payload], aud, nonce, None, None, ChainBindingMode::SdHash).await?;
+
+    // The Delegate Holder presents with its own key, the one `delegate_jwk` names.
+    let mut delegate_holder = SDJWTHolder::new(issuer_verifier_2, Some(delegate_signer), chain, SDJWTSerializationFormat::Compact).await?;
+    let presentation = delegate_holder.create_presentation(Map::new(), Some(verifier_nonce.clone()), Some(verifier_aud.clone())).await?;
+
+    // A Verifier accepts a chain only when it opts in.
+    let options = SDJWTVerifierOptions::default().with_delegation(true);
+    let verifier = SDJWTVerifier::new_with_options(signature_verifier, presentation, Some(verifier_aud), Some(verifier_nonce), SDJWTSerializationFormat::Compact, options).await?;
+    let issuer_claims = verifier.verified_claims;
+    let delegation = verifier.delegation.unwrap();
+    let delegated = &delegation.delegate_payloads[0][0];
+    let presenter_keys = &delegation.cnfs[0];
+    Ok(())
+}
+```
+
+A link may offer several Delegate Payloads as alternatives; the Delegate
+Holder picks one with `select_delegate_alternative(index)` before presenting
+or delegating again. The index counts the alternatives the link discloses, in
+order, and is the same index as in a Verifier's `delegation.delegate_payloads`.
+`SDJWTVerifier::verify_delegation` lets a Delegate Holder validate a chain it
+received while the last link's alternatives are still open. When presenting a
+chain, `create_presentation` takes an empty `claims_to_disclose`: the
+Disclosures were chosen when delegating.
+
+**What a Verifier gets.** `SDJWTVerifier::new` and `new_with_options` reject
+a chain unless the options say `with_delegation(true)`. `verified_claims` is always the Issuer's claims.
+What each Delegate Holder was delegated is in `delegation.delegate_payloads`,
+one entry per link, and is never merged into `verified_claims`, because a
+Delegate Payload is written by a Holder, not by the Issuer.
+`delegation.cnfs` has one entry per link, aligned with `delegate_payloads`:
+the key(s) that link binds, empty for a terminal link. The final KB-JWT is
+verified only when `expected_aud` and `expected_nonce` are given; without
+them it is not checked.
+
+**Security notes.**
+
+- A Delegate Holder that receives a chain must call
+  `SDJWTVerifier::verify_delegation` with its expected `aud` and `nonce`, and
+  compare the last entry of `delegation.cnfs` with its own key, before using
+  the chain. `SDJWTHolder::new` verifies only the Issuer signature.
+- `verified_claims["cnf"]` is the original Holder's key, bound by the Issuer,
+  not the key of whoever presents the chain.
+- A Verifier accepts chains only with `with_delegation(true)`, and should
+  then apply the restrictions it finds in `delegation.delegate_payloads`.
+- A link carries every claim a Key Binding JWT verifier checks, so a verifier
+  must tell the two apart by `typ`. This library does.
+- `delegate(.., claims_to_disclose: None, ..)` forwards every Issuer
+  Disclosure the Holder has.
+
+Choices where the draft is unclear, and limits:
+
+| Topic | Behaviour |
+|---|---|
+| Delegate Payload alternatives | Every alternative is a Disclosure, including a single one; a single inline element is still accepted |
+| Claims on a link | `iat`, `aud` and `nonce`; `iat` must not be in the future, with no maximum age |
+| Binding hashes | Computed with the preceding component's `_sd_alg` |
+| Disclosures | Each component's Disclosures are checked on their own |
+| Size | At most 32 links, and 32 alternatives per link |
+| `cnf` | All alternatives of a link either have `cnf` or none has |
+
+Not implemented yet:
+
+- Chains in the JSON serialization (they are rejected).
+- Selective disclosure inside a Delegate Payload.
+- The OpenID4VP `transaction_data` profile.
+- Delegation-policy claims.
+
 ## Repository structure
 
 ### SD-JWT Rust crate

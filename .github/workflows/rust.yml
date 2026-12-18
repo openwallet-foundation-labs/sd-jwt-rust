@@ -20,6 +20,8 @@ jobs:
         run: cargo build --verbose
       - name: Run tests
         run: cargo test --verbose
+      - name: Run tests (delegate)
+        run: cargo test --features delegate --verbose
       - name: Run tests (AWS-LC)
         run: cargo test -F aws_lc_rs --no-default-features --verbose
       - name: Build (sync)
@@ -44,3 +46,5 @@ jobs:
           node-version: 22
       - name: Run tests (wasm32, Node)
         run: wasm-pack test --node -- --test wasm
+      - name: Run tests (wasm32, Node, delegate)
+        run: wasm-pack test --node -- --features delegate --test wasm
