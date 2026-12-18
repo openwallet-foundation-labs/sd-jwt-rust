@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+
 use crate::utils::fixtures::{HOLDER_JWK_KEY, HOLDER_KEY, ISSUER_KEY, ISSUER_PUBLIC_KEY};
 use jsonwebtoken::{DecodingKey, EncodingKey};
 use rstest::rstest;
 use sd_jwt_rs::issuer::ClaimsForSelectiveDisclosureStrategy;
 use sd_jwt_rs::{
-    SDJWTDigestAlgorithm, SDJWTHolder, SDJWTIssuer, SDJWTKeyWithAlg, SDJWTSerializationFormat,
-    SDJWTSignatureVerifierBuiltin, SDJWTSignerBuiltin, SDJWTVerifier,
+    SDJWTDigestAlgorithm, SDJWTKeyWithAlg, SDJWTSerializationFormat, SDJWTSignatureVerifierBuiltin,
+    SDJWTSignerBuiltin,
 };
+use sd_jwt_rs::{SDJWTHolder, SDJWTIssuer, SDJWTVerifier};
 use serde_json::json;
 
 mod utils;
@@ -15,7 +18,8 @@ mod utils;
 #[rstest]
 #[case(SDJWTDigestAlgorithm::Sha384)]
 #[case(SDJWTDigestAlgorithm::Sha512)]
-fn verify_non_default_digests_through_public_api(#[case] algorithm: SDJWTDigestAlgorithm) {
+#[pollster::test]
+async fn verify_non_default_digests_through_public_api(#[case] algorithm: SDJWTDigestAlgorithm) {
     let issuer_signer = SDJWTSignerBuiltin::new(SDJWTKeyWithAlg::new(
         EncodingKey::from_ec_pem(ISSUER_KEY.as_bytes()).unwrap(),
         "ES256",
@@ -30,7 +34,7 @@ fn verify_non_default_digests_through_public_api(#[case] algorithm: SDJWTDigestA
             Some(holder_jwk),
             false,
             SDJWTSerializationFormat::Compact,
-        )
+        ).await
         .unwrap();
 
     let issuer_jwt = issued.split('~').next().unwrap();
@@ -60,12 +64,14 @@ fn verify_non_default_digests_through_public_api(#[case] algorithm: SDJWTDigestA
         issued,
         SDJWTSerializationFormat::Compact,
     )
+    .await
     .unwrap()
     .create_presentation(
         json!({"email": true}).as_object().unwrap().clone(),
         Some("nonce".to_string()),
         Some("audience".to_string()),
     )
+    .await
     .unwrap();
 
     let claims = SDJWTVerifier::new(
@@ -75,6 +81,7 @@ fn verify_non_default_digests_through_public_api(#[case] algorithm: SDJWTDigestA
         Some("nonce".to_string()),
         SDJWTSerializationFormat::Compact,
     )
+    .await
     .unwrap()
     .verified_claims;
     assert_eq!(claims["email"], "alice@example.com");

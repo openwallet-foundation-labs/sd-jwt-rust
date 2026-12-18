@@ -5,6 +5,8 @@
 //! SD-JWTs co-signed by several Issuers in General JSON Serialization
 //! (RFC 9901 §8.3).
 
+#![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+
 use crate::utils::fixtures::{
     HOLDER_JWK_KEY, HOLDER_KEY, ISSUER_KEY, ISSUER_KEY_2, ISSUER_PUBLIC_KEY, ISSUER_PUBLIC_KEY_2,
     RFC_9901_GENERAL_JSON_EXAMPLE,
@@ -16,11 +18,11 @@ use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey};
 use sd_jwt_rs::error::Error;
 use sd_jwt_rs::issuer::ClaimsForSelectiveDisclosureStrategy;
 use sd_jwt_rs::{
-    KbJwtIatWindow, SDJWTHolder, SDJWTIssuer, SDJWTKeyRequest, SDJWTKeyWithAlg,
-    SDJWTSerializationFormat, SDJWTSignaturePolicy, SDJWTSignatureRole, SDJWTSignatureVerifier,
-    SDJWTSignatureVerifierBuiltin, SDJWTSigner, SDJWTSignerBuiltin, SDJWTVerifier,
+    KbJwtIatWindow, SDJWTKeyRequest, SDJWTKeyWithAlg, SDJWTSerializationFormat,
+    SDJWTSignaturePolicy, SDJWTSignatureRole, SDJWTSignatureVerifierBuiltin, SDJWTSignerBuiltin,
     SDJWTVerifierOptions, DEFAULT_SIGNING_ALG,
 };
+use sd_jwt_rs::{SDJWTHolder, SDJWTIssuer, SDJWTSignatureVerifier, SDJWTSigner, SDJWTVerifier};
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -77,7 +79,7 @@ fn verifier(kids: &[&str]) -> Box<dyn SDJWTSignatureVerifier> {
     Box::new(verifier)
 }
 
-fn verify(
+async fn verify(
     presentation: &str,
     kids: &[&str],
     policy: SDJWTSignaturePolicy,
@@ -90,6 +92,7 @@ fn verify(
         SDJWTSerializationFormat::GeneralJson,
         fixture_options(policy),
     )
+    .await
 }
 
 /// The RFC 9901 example carries a Key Binding JWT with a fixed `iat`, so the
@@ -101,7 +104,7 @@ fn fixture_options(policy: SDJWTSignaturePolicy) -> SDJWTVerifierOptions {
 }
 
 /// An SD-JWT issued with `K1` and co-signed with `K2`.
-fn co_signed_sd_jwt() -> String {
+async fn co_signed_sd_jwt() -> String {
     let holder_jwk: Jwk = serde_json::from_str(HOLDER_JWK_KEY).unwrap();
     let sd_jwt = issuer(ISSUER_KEY, Some(K1))
         .issue_sd_jwt(
@@ -116,14 +119,16 @@ fn co_signed_sd_jwt() -> String {
             false,
             SDJWTSerializationFormat::GeneralJson,
         )
+        .await
         .unwrap();
     issuer(ISSUER_KEY_2, Some(K2))
         .add_signature(&sd_jwt)
+        .await
         .unwrap()
 }
 
 /// A Holder presentation of `sd_jwt` disclosing `given_name`, with a KB-JWT.
-fn present(sd_jwt: &str, kids: &[&str], policy: SDJWTSignaturePolicy) -> String {
+async fn present(sd_jwt: &str, kids: &[&str], policy: SDJWTSignaturePolicy) -> String {
     let mut holder = SDJWTHolder::new_with_policy(
         verifier(kids),
         kb_signer(),
@@ -131,11 +136,13 @@ fn present(sd_jwt: &str, kids: &[&str], policy: SDJWTSignaturePolicy) -> String 
         SDJWTSerializationFormat::GeneralJson,
         policy,
     )
+    .await
     .unwrap();
     let mut claims = Map::new();
     claims.insert("given_name".to_owned(), Value::Bool(true));
     holder
         .create_presentation(claims, Some(NONCE.to_owned()), Some(AUD.to_owned()))
+        .await
         .unwrap()
 }
 
@@ -160,8 +167,8 @@ fn assert_err_contains<T>(result: sd_jwt_rs::error::Result<T>, needle: &str) {
     }
 }
 
-#[test]
-fn rfc_example_verifies_both_signatures() {
+#[pollster::test]
+async fn rfc_example_verifies_both_signatures() {
     // `kid` is in the unprotected headers, and the KB-JWT `sd_hash` is
     // computed over `signatures[0]`.
     let verifier = verify(
@@ -169,19 +176,21 @@ fn rfc_example_verifies_both_signatures() {
         &[K1, K2],
         SDJWTSignaturePolicy::All,
     )
+    .await
     .unwrap();
     assert_eq!(verifier.verified_claims["given_name"], "John");
     assert_eq!(verifier.verified_claims["family_name"], "Doe");
 }
 
-#[test]
-fn rfc_example_policy_with_one_known_key() {
+#[pollster::test]
+async fn rfc_example_policy_with_one_known_key() {
     assert_err_contains(
         verify(
             RFC_9901_GENERAL_JSON_EXAMPLE,
             &[K1],
             SDJWTSignaturePolicy::All,
-        ),
+        )
+        .await,
         "issuer-key-2",
     );
     assert!(verify(
@@ -189,6 +198,7 @@ fn rfc_example_policy_with_one_known_key() {
         &[K2],
         SDJWTSignaturePolicy::All
     )
+    .await
     .is_err());
 
     assert!(verify(
@@ -196,6 +206,7 @@ fn rfc_example_policy_with_one_known_key() {
         &[K1],
         SDJWTSignaturePolicy::Any
     )
+    .await
     .is_ok());
     // `signatures[0]` is the unverified one; the KB-JWT is still checked.
     assert!(verify(
@@ -203,14 +214,17 @@ fn rfc_example_policy_with_one_known_key() {
         &[K2],
         SDJWTSignaturePolicy::Any
     )
+    .await
     .is_ok());
 }
 
-#[test]
-fn co_signed_round_trip() {
-    let sd_jwt = co_signed_sd_jwt();
-    let presentation = present(&sd_jwt, &[K1, K2], SDJWTSignaturePolicy::All);
-    let verifier = verify(&presentation, &[K1, K2], SDJWTSignaturePolicy::All).unwrap();
+#[pollster::test]
+async fn co_signed_round_trip() {
+    let sd_jwt = co_signed_sd_jwt().await;
+    let presentation = present(&sd_jwt, &[K1, K2], SDJWTSignaturePolicy::All).await;
+    let verifier = verify(&presentation, &[K1, K2], SDJWTSignaturePolicy::All)
+        .await
+        .unwrap();
     assert_eq!(verifier.verified_claims["given_name"], "John");
     assert!(verifier.verified_claims.get("family_name").is_none());
 
@@ -231,9 +245,9 @@ fn co_signed_round_trip() {
     assert_eq!(kb_header["kid"], "holder-key");
 }
 
-#[test]
-fn co_signed_shape() {
-    let sd_jwt: Value = serde_json::from_str(&co_signed_sd_jwt()).unwrap();
+#[pollster::test]
+async fn co_signed_shape() {
+    let sd_jwt: Value = serde_json::from_str(&co_signed_sd_jwt().await).unwrap();
     let signatures = sd_jwt["signatures"].as_array().unwrap();
     assert_eq!(signatures.len(), 2);
     for (signature, kid) in signatures.iter().zip([K1, K2]) {
@@ -255,28 +269,40 @@ fn co_signed_shape() {
     );
 }
 
-#[test]
-fn holder_policy() {
-    let sd_jwt = co_signed_sd_jwt();
+#[pollster::test]
+async fn holder_policy() {
+    let sd_jwt = co_signed_sd_jwt().await;
     assert!(SDJWTHolder::new(
         verifier(&[K2]),
         kb_signer(),
         sd_jwt.clone(),
         SDJWTSerializationFormat::GeneralJson,
     )
+    .await
     .is_err());
-    let presentation = present(&sd_jwt, &[K2], SDJWTSignaturePolicy::Any);
-    assert!(verify(&presentation, &[K1, K2], SDJWTSignaturePolicy::All).is_ok());
+    let presentation = present(&sd_jwt, &[K2], SDJWTSignaturePolicy::Any).await;
+    assert!(verify(&presentation, &[K1, K2], SDJWTSignaturePolicy::All)
+        .await
+        .is_ok());
 }
 
-#[test]
-fn tampered_co_signature() {
-    let presentation = present(&co_signed_sd_jwt(), &[K1, K2], SDJWTSignaturePolicy::All);
+#[pollster::test]
+async fn tampered_co_signature() {
+    let presentation = present(
+        &co_signed_sd_jwt().await,
+        &[K1, K2],
+        SDJWTSignaturePolicy::All,
+    )
+    .await;
     let tampered = edit(&presentation, |json| {
         json["signatures"][1]["signature"] = json!("AAAA");
     });
-    assert!(verify(&tampered, &[K1, K2], SDJWTSignaturePolicy::All).is_err());
-    assert!(verify(&tampered, &[K1, K2], SDJWTSignaturePolicy::Any).is_ok());
+    assert!(verify(&tampered, &[K1, K2], SDJWTSignaturePolicy::All)
+        .await
+        .is_err());
+    assert!(verify(&tampered, &[K1, K2], SDJWTSignaturePolicy::Any)
+        .await
+        .is_ok());
 
     let all_tampered = edit(&presentation, |json| {
         let first = json["signatures"][0]["signature"].clone();
@@ -284,6 +310,7 @@ fn tampered_co_signature() {
         json["signatures"][1]["signature"] = first;
     });
     let err = verify(&all_tampered, &[K1, K2], SDJWTSignaturePolicy::Any)
+        .await
         .err()
         .unwrap()
         .to_string();
@@ -294,20 +321,32 @@ fn tampered_co_signature() {
     );
 }
 
-#[test]
-fn stripped_co_signature_passes_all() {
+#[pollster::test]
+async fn stripped_co_signature_passes_all() {
     // The `signatures` array is not integrity protected: the policy covers
     // the signatures present.
-    let presentation = present(&co_signed_sd_jwt(), &[K1, K2], SDJWTSignaturePolicy::All);
+    let presentation = present(
+        &co_signed_sd_jwt().await,
+        &[K1, K2],
+        SDJWTSignaturePolicy::All,
+    )
+    .await;
     let stripped = edit(&presentation, |json| {
         json["signatures"].as_array_mut().unwrap().truncate(1);
     });
-    assert!(verify(&stripped, &[K1, K2], SDJWTSignaturePolicy::All).is_ok());
+    assert!(verify(&stripped, &[K1, K2], SDJWTSignaturePolicy::All)
+        .await
+        .is_ok());
 }
 
-#[test]
-fn malformed_input_rejected_under_any() {
-    let presentation = present(&co_signed_sd_jwt(), &[K1, K2], SDJWTSignaturePolicy::All);
+#[pollster::test]
+async fn malformed_input_rejected_under_any() {
+    let presentation = present(
+        &co_signed_sd_jwt().await,
+        &[K1, K2],
+        SDJWTSignaturePolicy::All,
+    )
+    .await;
     type Mutation = fn(&mut Value);
     let cases: [(&str, Mutation); 7] = [
         ("both the protected and the unprotected header", |json| {
@@ -337,13 +376,16 @@ fn malformed_input_rejected_under_any() {
         let malformed = edit(&presentation, mutate);
         // A Verifier that knows only K1 would skip an unverifiable
         // `signatures[1]` under `Any`; a malformed one rejects the input.
-        assert_err_contains(verify(&malformed, &[K1], SDJWTSignaturePolicy::Any), needle);
+        assert_err_contains(
+            verify(&malformed, &[K1], SDJWTSignaturePolicy::Any).await,
+            needle,
+        );
     }
 }
 
-#[test]
-fn malformed_co_signature_rejected_without_verification() {
-    let sd_jwt = edit(&co_signed_sd_jwt(), |json| {
+#[pollster::test]
+async fn malformed_co_signature_rejected_without_verification() {
+    let sd_jwt = edit(&co_signed_sd_jwt().await, |json| {
         json["signatures"][1]["protected"] = json!(b64_json(&json!({"alg": "HS256"})))
     });
     assert_err_contains(
@@ -352,13 +394,15 @@ fn malformed_co_signature_rejected_without_verification() {
     );
 }
 
-#[test]
-fn unprotected_header_absent_or_empty() {
-    let sd_jwt = co_signed_sd_jwt();
+#[pollster::test]
+async fn unprotected_header_absent_or_empty() {
+    let sd_jwt = co_signed_sd_jwt().await;
     // sd-jwt-js writes an empty unprotected header as `{}`.
     let empty = edit(&sd_jwt, |json| json["signatures"][1]["header"] = json!({}));
-    let presentation = present(&empty, &[K1, K2], SDJWTSignaturePolicy::All);
-    assert!(verify(&presentation, &[K1, K2], SDJWTSignaturePolicy::All).is_ok());
+    let presentation = present(&empty, &[K1, K2], SDJWTSignaturePolicy::All).await;
+    assert!(verify(&presentation, &[K1, K2], SDJWTSignaturePolicy::All)
+        .await
+        .is_ok());
 
     // No Disclosures: the first signature's `header` may be absent too.
     let no_disclosures = edit(&sd_jwt, |json| {
@@ -373,11 +417,12 @@ fn unprotected_header_absent_or_empty() {
         no_disclosures,
         SDJWTSerializationFormat::GeneralJson,
     )
+    .await
     .is_ok());
 }
 
-#[test]
-fn flattened_json_header_checks() {
+#[pollster::test]
+async fn flattened_json_header_checks() {
     let sd_jwt = issuer(ISSUER_KEY, Some(K1))
         .issue_sd_jwt(
             json!({"iss": "https://issuer.example.com", "given_name": "John"}),
@@ -386,30 +431,32 @@ fn flattened_json_header_checks() {
             false,
             SDJWTSerializationFormat::FlattenedJson,
         )
+        .await
         .unwrap();
-    let holder = |sd_jwt: String| {
+    let holder = async |sd_jwt: String| {
         SDJWTHolder::new(
             verifier(&[K1]),
             kb_signer(),
             sd_jwt,
             SDJWTSerializationFormat::FlattenedJson,
         )
+        .await
     };
 
     let no_header = edit(&sd_jwt, |json| {
         json.as_object_mut().unwrap().remove("header");
     });
-    assert!(holder(no_header).is_ok());
+    assert!(holder(no_header).await.is_ok());
 
     let overlap = edit(&sd_jwt, |json| json["header"]["alg"] = json!("ES256"));
     assert_err_contains(
-        holder(overlap),
+        holder(overlap).await,
         "both the protected and the unprotected header",
     );
 }
 
-#[test]
-fn unprotected_kid_kept_in_flattened_presentation() {
+#[pollster::test]
+async fn unprotected_kid_kept_in_flattened_presentation() {
     // The kid moves from the protected to the unprotected header; only the
     // Holder's pass-through is exercised, so no signature check.
     let sd_jwt = issuer(ISSUER_KEY, None)
@@ -420,48 +467,63 @@ fn unprotected_kid_kept_in_flattened_presentation() {
             false,
             SDJWTSerializationFormat::FlattenedJson,
         )
+        .await
         .unwrap();
     let with_kid = edit(&sd_jwt, |json| json["header"]["kid"] = json!(K1));
     let mut holder =
         SDJWTHolder::new_unverified(with_kid, SDJWTSerializationFormat::FlattenedJson).unwrap();
-    let presentation: Value =
-        serde_json::from_str(&holder.create_presentation(Map::new(), None, None).unwrap()).unwrap();
+    let presentation: Value = serde_json::from_str(
+        &holder
+            .create_presentation(Map::new(), None, None)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(presentation["header"]["kid"], K1);
 }
 
-#[test]
-fn add_signature_rejections() {
-    let sd_jwt = co_signed_sd_jwt();
+#[pollster::test]
+async fn add_signature_rejections() {
+    let sd_jwt = co_signed_sd_jwt().await;
 
-    let presentation = present(&sd_jwt, &[K1, K2], SDJWTSignaturePolicy::All);
+    let presentation = present(&sd_jwt, &[K1, K2], SDJWTSignaturePolicy::All).await;
     assert_err_contains(
-        issuer(ISSUER_KEY_2, Some("issuer-key-3")).add_signature(&presentation),
+        issuer(ISSUER_KEY_2, Some("issuer-key-3"))
+            .add_signature(&presentation)
+            .await,
         "SD-JWT+KB cannot be co-signed",
     );
 }
 
-#[test]
-fn co_signature_with_disallowed_alg() {
+#[pollster::test]
+async fn co_signature_with_disallowed_alg() {
     // An `alg` outside the allowlist is a failed signature, not malformed
     // input: under `Any` a co-signer using an unsupported algorithm is skipped.
     let sd_jwt = edit(RFC_9901_GENERAL_JSON_EXAMPLE, |json| {
         json["signatures"][1]["protected"] = json!(b64_json(&json!({"alg": "RS256"})));
     });
     assert_err_contains(
-        verify(&sd_jwt, &[K1, K2], SDJWTSignaturePolicy::All),
+        verify(&sd_jwt, &[K1, K2], SDJWTSignaturePolicy::All).await,
         "not an allowed verification algorithm",
     );
-    assert!(verify(&sd_jwt, &[K1, K2], SDJWTSignaturePolicy::Any).is_ok());
+    assert!(verify(&sd_jwt, &[K1, K2], SDJWTSignaturePolicy::Any)
+        .await
+        .is_ok());
 }
 
-#[test]
-fn add_signature_keeps_unknown_members() {
-    let sd_jwt = edit(&co_signed_sd_jwt(), |json| {
+#[pollster::test]
+async fn add_signature_keeps_unknown_members() {
+    let sd_jwt = edit(&co_signed_sd_jwt().await, |json| {
         json["signatures"][0]["header"]["x5u"] = json!("https://issuer.example.com/x5u");
         json["extra"] = json!(1);
     });
-    let sd_jwt: Value =
-        serde_json::from_str(&issuer(ISSUER_KEY_2, None).add_signature(&sd_jwt).unwrap()).unwrap();
+    let sd_jwt: Value = serde_json::from_str(
+        &issuer(ISSUER_KEY_2, None)
+            .add_signature(&sd_jwt)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         sd_jwt["signatures"][0]["header"]["x5u"],
         "https://issuer.example.com/x5u"
@@ -476,11 +538,12 @@ struct Recording(
     Arc<Mutex<Vec<SDJWTKeyRequest>>>,
 );
 
+#[sd_jwt_rs::async_trait]
 impl SDJWTSignatureVerifier for Recording {
     fn allowed_algs(&self, role: SDJWTSignatureRole) -> sd_jwt_rs::error::Result<Vec<String>> {
         self.0.allowed_algs(role)
     }
-    fn verify(
+    async fn verify(
         &self,
         message: &[u8],
         signature: &[u8],
@@ -489,13 +552,13 @@ impl SDJWTSignatureVerifier for Recording {
         if request.role == SDJWTSignatureRole::IssuerJwt {
             self.1.lock().unwrap().push(request.clone());
         }
-        self.0.verify(message, signature, request)
+        self.0.verify(message, signature, request).await
     }
 }
 
 /// Verifies `sd_jwt` with the `K1` and `K2` keys, returning the
 /// Issuer signature requests offered to the verifier.
-fn offered_requests(sd_jwt: &str, policy: SDJWTSignaturePolicy) -> Vec<SDJWTKeyRequest> {
+async fn offered_requests(sd_jwt: &str, policy: SDJWTSignaturePolicy) -> Vec<SDJWTKeyRequest> {
     let offered = Arc::new(Mutex::new(Vec::new()));
     SDJWTVerifier::new_with_options(
         Box::new(Recording(verifier(&[K1, K2]), offered.clone())),
@@ -505,16 +568,17 @@ fn offered_requests(sd_jwt: &str, policy: SDJWTSignaturePolicy) -> Vec<SDJWTKeyR
         SDJWTSerializationFormat::GeneralJson,
         fixture_options(policy),
     )
+    .await
     .unwrap();
     let offered = offered.lock().unwrap().clone();
     offered
 }
 
-#[test]
-fn any_stops_at_first_verified_signature() {
+#[pollster::test]
+async fn any_stops_at_first_verified_signature() {
     // A verifier recording the keys it accepts sees only the signatures
     // offered before the first success.
-    let offered = offered_requests(RFC_9901_GENERAL_JSON_EXAMPLE, SDJWTSignaturePolicy::Any);
+    let offered = offered_requests(RFC_9901_GENERAL_JSON_EXAMPLE, SDJWTSignaturePolicy::Any).await;
     let kids: Vec<_> = offered
         .iter()
         .map(|request| request.kid.as_deref())
@@ -522,8 +586,8 @@ fn any_stops_at_first_verified_signature() {
     assert_eq!(kids, [Some(K1)]);
 }
 
-#[test]
-fn signer_header_reaches_verifier() {
+#[pollster::test]
+async fn signer_header_reaches_verifier() {
     let cert = b"not a real certificate".to_vec();
     let jwk: Jwk = serde_json::from_str(HOLDER_JWK_KEY).unwrap();
     let co_signer = SDJWTSignerBuiltin::new(SDJWTKeyWithAlg::new(
@@ -535,11 +599,12 @@ fn signer_header_reaches_verifier() {
     .with_x5c(vec![cert.clone()])
     .with_jwk(jwk.clone());
     let sd_jwt = SDJWTIssuer::new(Box::new(co_signer))
-        .add_signature(&co_signed_sd_jwt())
+        .add_signature(&co_signed_sd_jwt().await)
+        .await
         .unwrap();
-    let sd_jwt = present(&sd_jwt, &[K1, K2], SDJWTSignaturePolicy::All);
+    let sd_jwt = present(&sd_jwt, &[K1, K2], SDJWTSignaturePolicy::All).await;
 
-    let offered = offered_requests(&sd_jwt, SDJWTSignaturePolicy::All);
+    let offered = offered_requests(&sd_jwt, SDJWTSignaturePolicy::All).await;
     let request = &offered[2];
     assert_eq!(request.alg, DEFAULT_SIGNING_ALG);
     assert_eq!(request.kid.as_deref(), Some(K2));
@@ -550,20 +615,22 @@ fn signer_header_reaches_verifier() {
     assert_eq!(offered[0].jwk, None);
 }
 
-#[test]
-fn relabelled_kids_fail_with_kid_bound_keys() {
+#[pollster::test]
+async fn relabelled_kids_fail_with_kid_bound_keys() {
     // The unprotected `kid`s are not integrity protected; a verifier that
     // binds every `kid` to its own key (no default key) catches a swap.
     let swapped = edit(RFC_9901_GENERAL_JSON_EXAMPLE, |json| {
         json["signatures"][0]["header"]["kid"] = json!(K2);
         json["signatures"][1]["header"]["kid"] = json!(K1);
     });
-    assert!(verify(&swapped, &[K1, K2], SDJWTSignaturePolicy::Any).is_err());
+    assert!(verify(&swapped, &[K1, K2], SDJWTSignaturePolicy::Any)
+        .await
+        .is_err());
 }
 
-#[test]
-fn null_members_in_first_header_read_as_absent() {
-    let sd_jwt = edit(&co_signed_sd_jwt(), |json| {
+#[pollster::test]
+async fn null_members_in_first_header_read_as_absent() {
+    let sd_jwt = edit(&co_signed_sd_jwt().await, |json| {
         json["signatures"][0]["header"] = json!({"disclosures": null, "kb_jwt": null});
     });
     let holder = SDJWTHolder::new(
@@ -571,12 +638,13 @@ fn null_members_in_first_header_read_as_absent() {
         kb_signer(),
         sd_jwt,
         SDJWTSerializationFormat::GeneralJson,
-    );
+    )
+    .await;
     assert!(holder.is_ok());
 }
 
-#[test]
-fn single_signature_errors_unchanged() {
+#[pollster::test]
+async fn single_signature_errors_unchanged() {
     let encode = |value: Value| URL_SAFE_NO_PAD.encode(value.to_string());
     // The algorithm allowlist is checked before the signature is decoded.
     let compact = format!(
@@ -590,7 +658,8 @@ fn single_signature_errors_unchanged() {
         None,
         None,
         SDJWTSerializationFormat::Compact,
-    );
+    )
+    .await;
     assert!(matches!(result, Err(Error::InvalidInput(_))));
     assert_err_contains(result, "not an allowed verification algorithm");
 
@@ -610,12 +679,13 @@ fn single_signature_errors_unchanged() {
 /// co-signers apart without `kid`.
 struct AnyTrustedKey(Vec<DecodingKey>);
 
+#[sd_jwt_rs::async_trait]
 impl SDJWTSignatureVerifier for AnyTrustedKey {
     fn allowed_algs(&self, _role: SDJWTSignatureRole) -> sd_jwt_rs::error::Result<Vec<String>> {
         Ok(vec![DEFAULT_SIGNING_ALG.to_owned()])
     }
 
-    fn verify(
+    async fn verify(
         &self,
         message: &[u8],
         signature: &[u8],
@@ -633,8 +703,8 @@ impl SDJWTSignatureVerifier for AnyTrustedKey {
     }
 }
 
-#[test]
-fn co_signed_without_kid() {
+#[pollster::test]
+async fn co_signed_without_kid() {
     let sd_jwt = issuer(ISSUER_KEY, None)
         .issue_sd_jwt(
             json!({"iss": "https://issuer.example.com", "given_name": "John"}),
@@ -643,9 +713,13 @@ fn co_signed_without_kid() {
             false,
             SDJWTSerializationFormat::GeneralJson,
         )
+        .await
         .unwrap();
-    let sd_jwt = issuer(ISSUER_KEY_2, None).add_signature(&sd_jwt).unwrap();
-    let verify_with = |signature_verifier: Box<dyn SDJWTSignatureVerifier>| {
+    let sd_jwt = issuer(ISSUER_KEY_2, None)
+        .add_signature(&sd_jwt)
+        .await
+        .unwrap();
+    let verify_with = async |signature_verifier: Box<dyn SDJWTSignatureVerifier>| {
         SDJWTVerifier::new(
             signature_verifier,
             sd_jwt.clone(),
@@ -653,11 +727,14 @@ fn co_signed_without_kid() {
             None,
             SDJWTSerializationFormat::GeneralJson,
         )
+        .await
     };
 
     let keys = [ISSUER_PUBLIC_KEY, ISSUER_PUBLIC_KEY_2]
         .map(|pem| DecodingKey::from_ec_pem(pem.as_bytes()).unwrap());
-    assert!(verify_with(Box::new(AnyTrustedKey(keys.into()))).is_ok());
+    assert!(verify_with(Box::new(AnyTrustedKey(keys.into())))
+        .await
+        .is_ok());
 
     // The builtin verifier checks every `kid`-less signature against its
     // default key, so the co-signature fails.
@@ -667,5 +744,5 @@ fn co_signed_without_kid() {
             DEFAULT_SIGNING_ALG,
         ))
         .unwrap();
-    assert!(verify_with(Box::new(default_key_only)).is_err());
+    assert!(verify_with(Box::new(default_key_only)).await.is_err());
 }
