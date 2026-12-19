@@ -10,13 +10,19 @@ repository = "https://github.com/openwallet-foundation-labs/sd-jwt-rust"
 documentation = "https://docs.rs/sd-jwt-rs"
 homepage = "https://github.com/openwallet-foundation-labs/sd-jwt-rust"
 
+[package.metadata.docs.rs]
+features = ["sync"]
+
 [features]
 default = ["rust_crypto"]
 mock_salts = ["lazy_static"]
 rust_crypto = ["jsonwebtoken/rust_crypto"]
 aws_lc_rs = ["jsonwebtoken/aws_lc_rs"]
+# The synchronous API, in `sd_jwt_rs::sync`.
+sync = []
 
 [dependencies]
+async-trait = "0.1"
 base64 = "0.23.1"
 hmac = "0.13.0"
 jsonwebtoken = "11.0.0"
@@ -30,8 +36,11 @@ thiserror = "2.0.20"
 strum = { version = "0.28.0", default-features = false, features = ["std", "derive"] }
 
 [dev-dependencies]
+# Enables `sync` in every test run, so its tests are never skipped.
+sd-jwt-rs = { path = ".", default-features = false, features = ["sync"] }
 rstest = "0.27.0"
 regex = "1.10"
+pollster = { version = "0.4", features = ["macro"] }
 
 # On wasm32-unknown-unknown, randomness and the clock come from the JavaScript host.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
@@ -43,3 +52,5 @@ js-sys = "0.3"
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
 wasm-bindgen-test = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"

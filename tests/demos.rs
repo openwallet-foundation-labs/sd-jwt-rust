@@ -2,6 +2,8 @@
 // https://www.dsr-corporation.com
 // SPDX-License-Identifier: Apache-2.0
 
+#![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+
 use crate::utils::fixtures::{
     ADDRESS_CLAIMS, ADDRESS_ONLY_STRUCTURED_JSONPATH, ADDRESS_ONLY_STRUCTURED_ONE_OPEN_JSONPATH,
     ARRAYED_CLAIMS, ARRAYED_CLAIMS_JSONPATH, COMPLEX_EIDAS_CLAIMS, COMPLEX_EIDAS_JSONPATH,
@@ -13,10 +15,10 @@ use jsonwebtoken::{DecodingKey, EncodingKey};
 use rstest::{fixture, rstest};
 use sd_jwt_rs::issuer::ClaimsForSelectiveDisclosureStrategy;
 use sd_jwt_rs::{
-    SDJWTFlattenedJson, SDJWTGeneralJson, SDJWTHolder, SDJWTIssuer, SDJWTKeyWithAlg,
-    SDJWTSerializationFormat, SDJWTSignatureVerifier, SDJWTSignatureVerifierBuiltin, SDJWTSigner,
-    SDJWTSignerBuiltin, SDJWTVerifier,
+    SDJWTFlattenedJson, SDJWTGeneralJson, SDJWTKeyWithAlg, SDJWTSerializationFormat,
+    SDJWTSignatureVerifierBuiltin, SDJWTSignerBuiltin,
 };
+use sd_jwt_rs::{SDJWTHolder, SDJWTIssuer, SDJWTSignatureVerifier, SDJWTSigner, SDJWTVerifier};
 use sd_jwt_rs::{
     ALLOWED_SIGNING_ALGS, COMBINED_SERIALIZATION_FORMAT_SEPARATOR, DEFAULT_SIGNING_ALG,
 };
@@ -319,11 +321,12 @@ fn presentation_metadata() -> (
 #[case(nested_array())]
 #[case(complex_eidas())]
 #[case(w3c_vc())]
-fn demo_positive_cases(
+#[pollster::test]
+async fn demo_positive_cases(
     issuer_key: SDJWTKeyWithAlg<EncodingKey>,
     #[case] data: (
         serde_json::Value,
-        ClaimsForSelectiveDisclosureStrategy,
+        ClaimsForSelectiveDisclosureStrategy<'_>,
         Map<String, Value>,
         usize,
     ),
@@ -352,6 +355,7 @@ fn demo_positive_cases(
             add_decoy,
             format.clone(),
         )
+        .await
         .unwrap();
     let issued = sd_jwt.clone();
     let mut holder = SDJWTHolder::new(
@@ -360,10 +364,12 @@ fn demo_positive_cases(
         sd_jwt.clone(),
         format.clone(),
     )
+    .await
     .unwrap();
     // Holder creates presentation.
     let presentation = holder
         .create_presentation(holder_disclosed_claims, nonce.clone(), aud.clone())
+        .await
         .unwrap();
 
     match format {
@@ -444,5 +450,6 @@ fn demo_positive_cases(
         nonce,
         format,
     )
+    .await
     .unwrap();
 }

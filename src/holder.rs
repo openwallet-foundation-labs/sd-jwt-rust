@@ -61,7 +61,7 @@ impl SDJWTHolder {
     /// * `InvalidInput` - If the serialization format is not supported
     /// * `InvalidState` - If the SD JWT data is not valid
     /// * `DeserializationError` - If the SD JWT serialization is not valid
-    pub fn new(
+    pub async fn new(
         signature_verifier: Box<dyn SDJWTSignatureVerifier>,
         key_binding_signer: Option<Box<dyn SDJWTSigner>>,
         sd_jwt_with_disclosures: String,
@@ -74,6 +74,7 @@ impl SDJWTHolder {
             serialization_format,
             SDJWTSignaturePolicy::All,
         )
+        .await
     }
 
     /// Like [`SDJWTHolder::new`], with an explicit policy for which Issuer
@@ -86,20 +87,32 @@ impl SDJWTHolder {
     /// * `sd_jwt_with_disclosures` - SD JWT with disclosures in the format specified by `serialization_format`
     /// * `serialization_format` - Serialization format of the SD JWT, see [SDJWTSerializationFormat].
     /// * `signature_policy` - Which Issuer signatures must verify, see [SDJWTSignaturePolicy].
-    pub fn new_with_policy(
+    pub async fn new_with_policy(
         signature_verifier: Box<dyn SDJWTSignatureVerifier>,
         key_binding_signer: Option<Box<dyn SDJWTSigner>>,
         sd_jwt_with_disclosures: String,
         serialization_format: SDJWTSerializationFormat,
         signature_policy: SDJWTSignaturePolicy,
     ) -> Result<Self> {
-        Self::build(
+        let mut holder = Self::parse(
             sd_jwt_with_disclosures,
             serialization_format,
             Some(signature_verifier),
             key_binding_signer,
-            signature_policy,
-        )
+        )?;
+        let signature_verifier =
+            holder
+                .signature_verifier
+                .as_deref()
+                .ok_or(Error::InvalidState(
+                    "Missing signature verifier".to_string(),
+                ))?;
+        let sd_jwt_payload = holder
+            .sd_jwt_engine
+            .process_issuer_jwt(signature_verifier, signature_policy)
+            .await?;
+        holder.finish_build(sd_jwt_payload)?;
+        Ok(holder)
     }
 
     /// Like [`SDJWTHolder::new`], but skips the cryptographic Issuer-signature
@@ -123,21 +136,18 @@ impl SDJWTHolder {
         sd_jwt_with_disclosures: String,
         serialization_format: SDJWTSerializationFormat,
     ) -> Result<Self> {
-        Self::build(
-            sd_jwt_with_disclosures,
-            serialization_format,
-            None,
-            None,
-            SDJWTSignaturePolicy::All,
-        )
+        let mut holder = Self::parse(sd_jwt_with_disclosures, serialization_format, None, None)?;
+        let sd_jwt_payload = holder.sd_jwt_engine.process_issuer_jwt_unverified()?;
+        holder.finish_build(sd_jwt_payload)?;
+        Ok(holder)
     }
 
-    fn build(
+    /// Parses an SD-JWT received from an Issuer; no signature is checked.
+    fn parse(
         sd_jwt_with_disclosures: String,
         serialization_format: SDJWTSerializationFormat,
         signature_verifier: Option<Box<dyn SDJWTSignatureVerifier>>,
         key_binding_signer: Option<Box<dyn SDJWTSigner>>,
-        signature_policy: SDJWTSignaturePolicy,
     ) -> Result<Self> {
         let mut holder = SDJWTHolder {
             sd_jwt_engine: SDJWTCommon {
@@ -167,21 +177,23 @@ impl SDJWTHolder {
             ));
         }
 
-        holder.sd_jwt_payload = holder
-            .sd_jwt_engine
-            .process_issuer_jwt(holder.signature_verifier.as_deref(), signature_policy)?;
-        holder
-            .sd_jwt_engine
-            .set_digest_algorithm(&holder.sd_jwt_payload)?;
-        holder.serialized_sd_jwt = holder
+        Ok(holder)
+    }
+
+    /// Takes the processed Issuer-signed JWT payload and indexes the Disclosures.
+    fn finish_build(&mut self, sd_jwt_payload: Map<String, Value>) -> Result<()> {
+        self.sd_jwt_payload = sd_jwt_payload;
+        self.sd_jwt_engine
+            .set_digest_algorithm(&self.sd_jwt_payload)?;
+        self.serialized_sd_jwt = self
             .sd_jwt_engine
             .unverified_sd_jwt
             .take()
             .ok_or(Error::InvalidState("Cannot take jwt".to_string()))?;
 
-        holder.sd_jwt_engine.create_hash_mappings()?;
+        self.sd_jwt_engine.create_hash_mappings()?;
 
-        Ok(holder)
+        Ok(())
     }
 
     /// Create a presentation based on the SD JWT provided by issuer.
@@ -197,7 +209,7 @@ impl SDJWTHolder {
     ///
     /// # Returns
     /// * `String` - Presentation in the format specified by `serialization_format` in the constructor. It can be either compact or json.
-    pub fn create_presentation(
+    pub async fn create_presentation(
         &mut self,
         claims_to_disclose: Map<String, Value>,
         nonce: Option<String>,
@@ -213,7 +225,7 @@ impl SDJWTHolder {
         self.hs_disclosures = self.select_disclosures(&self.sd_jwt_payload, claims_to_disclose)?;
 
         if let (Some(nonce), Some(aud)) = (nonce, aud) {
-            self.serialized_key_binding_jwt = self.create_key_binding_jwt(nonce, aud)?;
+            self.serialized_key_binding_jwt = self.create_key_binding_jwt(nonce, aud).await?;
         }
 
         let sd_jwt_presentation = match self.sd_jwt_engine.serialization_format {
@@ -458,7 +470,7 @@ impl SDJWTHolder {
 
         Ok(hash_to_disclosure)
     }
-    fn create_key_binding_jwt(&mut self, nonce: String, aud: String) -> Result<String> {
+    async fn create_key_binding_jwt(&mut self, nonce: String, aud: String) -> Result<String> {
         let signer = self.key_binding_signer.as_deref().ok_or_else(|| {
             Error::InvalidInput("Key Binding requires a Key Binding signer".to_string())
         })?;
@@ -473,7 +485,7 @@ impl SDJWTHolder {
         let sd_hash = self.key_binding_digest_hash();
         self.key_binding_jwt_payload
             .insert(KB_DIGEST_KEY.to_owned(), Value::String(sd_hash));
-        crypto_provider::encode_jws(&header, &self.key_binding_jwt_payload, signer)
+        crypto_provider::encode_jws(&header, &self.key_binding_jwt_payload, signer).await
     }
 
     /// The `sd_hash` input for the Key Binding JWT — the counterpart of
@@ -491,12 +503,11 @@ impl SDJWTHolder {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod tests {
     use crate::issuer::ClaimsForSelectiveDisclosureStrategy;
-    use crate::{
-        SDJWTHolder, SDJWTIssuer, SDJWTSerializationFormat, COMBINED_SERIALIZATION_FORMAT_SEPARATOR,
-    };
+    use crate::{SDJWTHolder, SDJWTIssuer};
+    use crate::{SDJWTSerializationFormat, COMBINED_SERIALIZATION_FORMAT_SEPARATOR};
     use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header};
     use serde_json::{json, Map, Value};
     use std::collections::HashSet;
@@ -543,17 +554,18 @@ mod tests {
         struct KeyRequestAssertingVerifier<F> {
             assert: F,
         }
+        #[crate::async_trait]
         impl<F: Fn(&crate::SDJWTKeyRequest) -> crate::error::Result<()> + Send + Sync>
             crate::SDJWTSignatureVerifier for KeyRequestAssertingVerifier<F>
         {
-            fn verify(
+            async fn verify(
                 &self,
                 message: &[u8],
                 signature: &[u8],
                 request: &crate::SDJWTKeyRequest,
             ) -> crate::error::Result<()> {
                 (self.assert)(request)?;
-                issuer_verifier().verify(message, signature, request)
+                issuer_verifier().verify(message, signature, request).await
             }
             fn allowed_algs(
                 &self,
@@ -569,11 +581,12 @@ mod tests {
     /// Binding JWT signing.
     fn kb_sign_failing_signer() -> Box<dyn crate::SDJWTSigner> {
         struct KbSignFailingSigner;
+        #[crate::async_trait]
         impl crate::SDJWTSigner for KbSignFailingSigner {
             fn header(&self) -> crate::error::Result<crate::SDJWTSignerHeader> {
                 Ok(crate::SDJWTSignerHeader::new(crate::DEFAULT_SIGNING_ALG))
             }
-            fn sign(&self, _: &[u8]) -> crate::error::Result<Vec<u8>> {
+            async fn sign(&self, _: &[u8]) -> crate::error::Result<Vec<u8>> {
                 Err(crate::error::Error::KeyNotFound(
                     "keystore unavailable".to_string(),
                 ))
@@ -582,7 +595,7 @@ mod tests {
         Box::new(KbSignFailingSigner)
     }
 
-    fn issue_compact(claims: &Value, add_decoy_claims: bool) -> String {
+    async fn issue_compact(claims: &Value, add_decoy_claims: bool) -> String {
         SDJWTIssuer::new(issuer_signer())
             .issue_sd_jwt(
                 claims.clone(),
@@ -591,6 +604,7 @@ mod tests {
                 add_decoy_claims,
                 SDJWTSerializationFormat::Compact,
             )
+            .await
             .unwrap()
     }
 
@@ -604,10 +618,11 @@ mod tests {
     }
 
     /// Presents `claims_to_disclose` from a compact SD-JWT without Key Binding.
-    fn present(sd_jwt: String, claims_to_disclose: Value) -> crate::error::Result<String> {
+    async fn present(sd_jwt: String, claims_to_disclose: Value) -> crate::error::Result<String> {
         SDJWTHolder::new_unverified(sd_jwt, SDJWTSerializationFormat::Compact)
             .unwrap()
             .create_presentation(claims_to_disclose.as_object().unwrap().clone(), None, None)
+            .await
     }
 
     /// The Disclosures of a compact presentation, decoded.
@@ -622,49 +637,55 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn optional_claim_absent_is_skipped() {
-        let sd_jwt = issue_compact(&name_and_nationalities(), false);
-        let presentation = present(sd_jwt, json!({"name": true, "nickname": "optional"})).unwrap();
+    #[pollster::test]
+    async fn optional_claim_absent_is_skipped() {
+        let sd_jwt = issue_compact(&name_and_nationalities(), false).await;
+        let presentation = present(sd_jwt, json!({"name": true, "nickname": "optional"}))
+            .await
+            .unwrap();
         let disclosures = presented_disclosures(&presentation);
         assert_eq!(disclosures.len(), 1);
         assert_eq!(disclosures[0][1], "name");
     }
 
-    #[test]
-    fn optional_claim_present_is_disclosed() {
-        let sd_jwt = issue_compact(&name_and_nationalities(), false);
-        let presentation = present(sd_jwt, json!({"name": "optional"})).unwrap();
+    #[pollster::test]
+    async fn optional_claim_present_is_disclosed() {
+        let sd_jwt = issue_compact(&name_and_nationalities(), false).await;
+        let presentation = present(sd_jwt, json!({"name": "optional"})).await.unwrap();
         let disclosures = presented_disclosures(&presentation);
         assert_eq!(disclosures.len(), 1);
         assert_eq!(disclosures[0][1], "name");
     }
 
-    #[test]
-    fn optional_object_claim_absent_is_skipped() {
-        let sd_jwt = issue_compact(&name_and_nationalities(), false);
-        let presentation = present(sd_jwt, json!({"address": "optional"})).unwrap();
+    #[pollster::test]
+    async fn optional_object_claim_absent_is_skipped() {
+        let sd_jwt = issue_compact(&name_and_nationalities(), false).await;
+        let presentation = present(sd_jwt, json!({"address": "optional"}))
+            .await
+            .unwrap();
         assert!(presented_disclosures(&presentation).is_empty());
     }
 
-    #[test]
-    fn required_claim_absent_still_errors() {
-        let sd_jwt = issue_compact(&name_and_nationalities(), false);
-        let result = present(sd_jwt, json!({"nickname": true}));
+    #[pollster::test]
+    async fn required_claim_absent_still_errors() {
+        let sd_jwt = issue_compact(&name_and_nationalities(), false).await;
+        let result = present(sd_jwt, json!({"nickname": true})).await;
         assert!(matches!(result, Err(crate::error::Error::InvalidState(_))));
     }
 
-    #[test]
-    fn children_of_missing_claim_error_instead_of_panic() {
-        let sd_jwt = issue_compact(&name_and_nationalities(), false);
-        let result = present(sd_jwt, json!({"address": {"street": true}}));
+    #[pollster::test]
+    async fn children_of_missing_claim_error_instead_of_panic() {
+        let sd_jwt = issue_compact(&name_and_nationalities(), false).await;
+        let result = present(sd_jwt, json!({"address": {"street": true}})).await;
         assert!(matches!(result, Err(crate::error::Error::InvalidState(_))));
     }
 
-    #[test]
-    fn optional_array_element_is_disclosed() {
-        let sd_jwt = issue_compact(&name_and_nationalities(), false);
-        let presentation = present(sd_jwt, json!({"nationalities": ["optional", true]})).unwrap();
+    #[pollster::test]
+    async fn optional_array_element_is_disclosed() {
+        let sd_jwt = issue_compact(&name_and_nationalities(), false).await;
+        let presentation = present(sd_jwt, json!({"nationalities": ["optional", true]}))
+            .await
+            .unwrap();
         let disclosed: Vec<Value> = presented_disclosures(&presentation)
             .into_iter()
             .filter(|disclosure| disclosure.as_array().unwrap().len() == 2)
@@ -673,18 +694,19 @@ mod tests {
         assert_eq!(disclosed, vec![json!("DE"), json!("US")]);
     }
 
-    #[test]
-    fn optional_nested_claim_absent_is_skipped() {
+    #[pollster::test]
+    async fn optional_nested_claim_absent_is_skipped() {
         let claims = json!({
             "iss": "https://example.com/issuer",
             "exp": 1883000000,
             "address": {"country": "DE"}
         });
-        let sd_jwt = issue_compact(&claims, false);
+        let sd_jwt = issue_compact(&claims, false).await;
         let presentation = present(
             sd_jwt,
             json!({"address": {"country": true, "region": "optional"}}),
         )
+        .await
         .unwrap();
         let mut names: Vec<String> = presented_disclosures(&presentation)
             .into_iter()
@@ -698,7 +720,7 @@ mod tests {
     ///
     /// This Issuer does not put decoys in arrays, so the payload is edited; the
     /// Holder is built unverified as that breaks the Issuer signature.
-    fn nationalities_after_a_decoy() -> String {
+    async fn nationalities_after_a_decoy() -> String {
         let sd_jwt = SDJWTIssuer::new(issuer_signer())
             .issue_sd_jwt(
                 name_and_nationalities(),
@@ -710,6 +732,7 @@ mod tests {
                 false,
                 SDJWTSerializationFormat::Compact,
             )
+            .await
             .unwrap();
         let (issuer_jwt, disclosures) = sd_jwt
             .split_once(COMBINED_SERIALIZATION_FORMAT_SEPARATOR)
@@ -727,35 +750,37 @@ mod tests {
         )
     }
 
-    fn disclosed_nationalities(claims_to_disclose: Value) -> Vec<Value> {
-        let presentation = present(nationalities_after_a_decoy(), claims_to_disclose).unwrap();
+    async fn disclosed_nationalities(claims_to_disclose: Value) -> Vec<Value> {
+        let presentation = present(nationalities_after_a_decoy().await, claims_to_disclose)
+            .await
+            .unwrap();
         presented_disclosures(&presentation)
             .into_iter()
             .map(|disclosure| disclosure[1].clone())
             .collect()
     }
 
-    #[test]
-    fn decoy_digest_in_array_does_not_panic() {
+    #[pollster::test]
+    async fn decoy_digest_in_array_does_not_panic() {
         // RFC 9901 §4.2.5 allows decoys among array elements; §7.1 step 3c.i ignores them.
-        let disclosed = disclosed_nationalities(json!({"nationalities": [true, true]}));
+        let disclosed = disclosed_nationalities(json!({"nationalities": [true, true]})).await;
         assert_eq!(disclosed, vec![json!("DE"), json!("US")]);
     }
 
-    #[test]
-    fn array_positions_do_not_count_decoys() {
+    #[pollster::test]
+    async fn array_positions_do_not_count_decoys() {
         // Positions refer to the array as verified, which has no decoys.
-        let second_only = disclosed_nationalities(json!({"nationalities": [false, true]}));
+        let second_only = disclosed_nationalities(json!({"nationalities": [false, true]})).await;
         assert_eq!(second_only, vec![json!("US")]);
-        let first_only = disclosed_nationalities(json!({"nationalities": [true]}));
+        let first_only = disclosed_nationalities(json!({"nationalities": [true]})).await;
         assert_eq!(first_only, vec![json!("DE")]);
         let optional_second =
-            disclosed_nationalities(json!({"nationalities": [false, "optional"]}));
+            disclosed_nationalities(json!({"nationalities": [false, "optional"]})).await;
         assert_eq!(optional_second, vec![json!("US")]);
     }
 
-    #[test]
-    fn new_unverified_still_rejects_expired_issuer_jwt() {
+    #[pollster::test]
+    async fn new_unverified_still_rejects_expired_issuer_jwt() {
         // `new_unverified` skips only the signature check; the keyless temporal
         // check still runs, so an expired Issuer JWT is rejected.
         let user_claims = json!({
@@ -773,6 +798,7 @@ mod tests {
                 false,
                 SDJWTSerializationFormat::Compact,
             )
+            .await
             .unwrap();
         let err = match SDJWTHolder::new_unverified(sd_jwt, SDJWTSerializationFormat::Compact) {
             Ok(_) => panic!("new_unverified must still reject an expired Issuer JWT"),
@@ -784,8 +810,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn new_accepts_valid_signature() {
+    #[pollster::test]
+    async fn new_accepts_valid_signature() {
         let user_claims = json!({
             "sub": "6c5c0a49-b589-431d-bae7-219122a9ec2c",
             "iss": "https://example.com/issuer",
@@ -801,6 +827,7 @@ mod tests {
                 false,
                 SDJWTSerializationFormat::Compact,
             )
+            .await
             .unwrap();
 
         let holder = SDJWTHolder::new(
@@ -808,12 +835,13 @@ mod tests {
             None,
             sd_jwt,
             SDJWTSerializationFormat::Compact,
-        );
+        )
+        .await;
         assert!(holder.is_ok());
     }
 
-    #[test]
-    fn new_rejects_tampered_signature() {
+    #[pollster::test]
+    async fn new_rejects_tampered_signature() {
         let user_claims = json!({
             "sub": "6c5c0a49-b589-431d-bae7-219122a9ec2c",
             "iss": "https://example.com/issuer",
@@ -829,6 +857,7 @@ mod tests {
                 false,
                 SDJWTSerializationFormat::Compact,
             )
+            .await
             .unwrap();
 
         // Corrupt the first character of the JWT signature segment. A leading
@@ -852,12 +881,13 @@ mod tests {
             None,
             tampered,
             SDJWTSerializationFormat::Compact,
-        );
+        )
+        .await;
         assert!(result.is_err());
     }
 
-    #[test]
-    fn new_unverified_accepts_tampered_signature() {
+    #[pollster::test]
+    async fn new_unverified_accepts_tampered_signature() {
         // `new_unverified` is the explicit opt-out of Issuer-signature
         // verification, for inputs already verified out of band or for test
         // fixtures: an SD-JWT whose signature would not verify is accepted.
@@ -876,6 +906,7 @@ mod tests {
                 false,
                 SDJWTSerializationFormat::Compact,
             )
+            .await
             .unwrap();
 
         let parts: Vec<&str> = sd_jwt.split('~').collect();
@@ -896,8 +927,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn new_accepts_issuer_jwt_with_aud() {
+    #[pollster::test]
+    async fn new_accepts_issuer_jwt_with_aud() {
         // An Issuer-signed JWT may legitimately carry an `aud` claim; the Holder's
         // signature check must accept it rather than reject it for lack of an
         // expected audience. NoSDClaims keeps `aud` as a plaintext top-level claim.
@@ -917,6 +948,7 @@ mod tests {
                 false,
                 SDJWTSerializationFormat::Compact,
             )
+            .await
             .unwrap();
 
         let holder = SDJWTHolder::new(
@@ -924,15 +956,16 @@ mod tests {
             None,
             sd_jwt,
             SDJWTSerializationFormat::Compact,
-        );
+        )
+        .await;
         assert!(
             holder.is_ok(),
             "Holder rejected a validly-signed Issuer JWT carrying an `aud` claim",
         );
     }
 
-    #[test]
-    fn new_rejects_issuer_jwt_with_future_nbf() {
+    #[pollster::test]
+    async fn new_rejects_issuer_jwt_with_future_nbf() {
         // An SD-JWT whose `nbf` is in the future is not yet valid.
         let payload = json!({
             "iss": "https://example.com/issuer",
@@ -950,7 +983,8 @@ mod tests {
             None,
             sd_jwt,
             SDJWTSerializationFormat::Compact,
-        );
+        )
+        .await;
         match result {
             Ok(_) => panic!("holder accepted an SD-JWT with a future `nbf`"),
             Err(err) => assert!(
@@ -960,8 +994,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn new_accepts_issuer_jwt_without_iss() {
+    #[pollster::test]
+    async fn new_accepts_issuer_jwt_without_iss() {
         // `iss` is optional in the Issuer-signed JWT; a pinned-key verifier
         // does not need it.
         let payload = json!({
@@ -979,7 +1013,8 @@ mod tests {
             None,
             sd_jwt,
             SDJWTSerializationFormat::Compact,
-        );
+        )
+        .await;
         assert!(
             holder.is_ok(),
             "Holder rejected a validly-signed SD-JWT without `iss`: {:?}",
@@ -987,8 +1022,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn new_propagates_signature_verifier_error() {
+    #[pollster::test]
+    async fn new_propagates_signature_verifier_error() {
         let user_claims = json!({
             "sub": "6c5c0a49-b589-431d-bae7-219122a9ec2c",
             "iss": "https://example.com/issuer",
@@ -1004,6 +1039,7 @@ mod tests {
                 false,
                 SDJWTSerializationFormat::Compact,
             )
+            .await
             .unwrap();
 
         let result = SDJWTHolder::new(
@@ -1015,7 +1051,8 @@ mod tests {
             None,
             sd_jwt,
             SDJWTSerializationFormat::Compact,
-        );
+        )
+        .await;
         match result {
             Ok(_) => panic!("holder accepted an SD-JWT its signature verifier rejected"),
             Err(err) => assert!(
@@ -1025,8 +1062,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn signature_verifier_receives_kid_from_header() {
+    #[pollster::test]
+    async fn signature_verifier_receives_kid_from_header() {
         let user_claims = json!({
             "iss": "https://example.com/issuer",
             "iat": 1683000000,
@@ -1047,12 +1084,13 @@ mod tests {
             None,
             sd_jwt,
             SDJWTSerializationFormat::Compact,
-        );
+        )
+        .await;
         assert!(result.is_ok(), "{:?}", result.err());
     }
 
-    #[test]
-    fn new_verifies_with_kid_selected_key() {
+    #[pollster::test]
+    async fn new_verifies_with_kid_selected_key() {
         // End to end: the library extracts the header `kid` and the builtin
         // selects the matching pinned key from its key set.
         let user_claims = json!({
@@ -1080,12 +1118,13 @@ mod tests {
             None,
             sd_jwt,
             SDJWTSerializationFormat::Compact,
-        );
+        )
+        .await;
         assert!(result.is_ok(), "{:?}", result.err());
     }
 
-    #[test]
-    fn signature_verifier_receives_decoded_x5c() {
+    #[pollster::test]
+    async fn signature_verifier_receives_decoded_x5c() {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         let user_claims = json!({
             "iss": "https://example.com/issuer",
@@ -1107,12 +1146,13 @@ mod tests {
             None,
             sd_jwt,
             SDJWTSerializationFormat::Compact,
-        );
+        )
+        .await;
         assert!(result.is_ok(), "{:?}", result.err());
     }
 
-    #[test]
-    fn new_rejects_corrupted_x5c() {
+    #[pollster::test]
+    async fn new_rejects_corrupted_x5c() {
         let user_claims = json!({
             "iss": "https://example.com/issuer",
             "iat": 1683000000,
@@ -1129,7 +1169,8 @@ mod tests {
             None,
             sd_jwt,
             SDJWTSerializationFormat::Compact,
-        );
+        )
+        .await;
         match result {
             Ok(_) => panic!("holder accepted an SD-JWT with corrupted `x5c`"),
             Err(err) => assert!(
@@ -1139,8 +1180,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn new_rejects_alg_none() {
+    #[pollster::test]
+    async fn new_rejects_alg_none() {
         let header = crate::utils::base64url_encode(b"{\"alg\":\"none\"}");
         let payload = crate::utils::base64url_encode(
             json!({"iss": "https://example.com/issuer"})
@@ -1154,7 +1195,8 @@ mod tests {
             None,
             sd_jwt,
             SDJWTSerializationFormat::Compact,
-        );
+        )
+        .await;
         match result {
             Ok(_) => panic!("holder accepted an SD-JWT signed with `alg: none`"),
             Err(err) => assert!(
@@ -1186,8 +1228,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn new_rejects_sd_jwt_with_key_binding() {
+    #[pollster::test]
+    async fn new_rejects_sd_jwt_with_key_binding() {
         let user_claims = json!({
             "sub": "6c5c0a49-b589-431d-bae7-219122a9ec2c",
             "iss": "https://example.com/issuer",
@@ -1203,6 +1245,7 @@ mod tests {
                 false,
                 SDJWTSerializationFormat::Compact,
             )
+            .await
             .unwrap();
 
         // An issued SD-JWT ends with a trailing `~` and carries no Key Binding
@@ -1217,8 +1260,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn create_presentation_propagates_kb_sign_error() {
+    #[pollster::test]
+    async fn create_presentation_propagates_kb_sign_error() {
         let user_claims = json!({
             "iss": "https://example.com/issuer",
             "iat": 1683000000,
@@ -1233,6 +1276,7 @@ mod tests {
                 false,
                 SDJWTSerializationFormat::Compact,
             )
+            .await
             .unwrap();
 
         let err = SDJWTHolder::new(
@@ -1241,12 +1285,14 @@ mod tests {
             sd_jwt,
             SDJWTSerializationFormat::Compact,
         )
+        .await
         .unwrap()
         .create_presentation(
             user_claims.as_object().unwrap().clone(),
             Some("nonce".to_string()),
             Some("aud".to_string()),
         )
+        .await
         .unwrap_err();
         assert!(
             err.to_string().contains("keystore unavailable"),
@@ -1254,8 +1300,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn create_presentation_requires_key_binding_signer() {
+    #[pollster::test]
+    async fn create_presentation_requires_key_binding_signer() {
         let user_claims = json!({
             "iss": "https://example.com/issuer",
             "iat": 1683000000,
@@ -1270,6 +1316,7 @@ mod tests {
                 false,
                 SDJWTSerializationFormat::Compact,
             )
+            .await
             .unwrap();
 
         let err = SDJWTHolder::new_unverified(sd_jwt, SDJWTSerializationFormat::Compact)
@@ -1279,6 +1326,7 @@ mod tests {
                 Some("nonce".to_string()),
                 Some("aud".to_string()),
             )
+            .await
             .unwrap_err();
         assert!(
             err.to_string().contains("requires a Key Binding signer"),
@@ -1286,8 +1334,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn create_full_presentation() {
+    #[pollster::test]
+    async fn create_full_presentation() {
         let user_claims = json!({
             "sub": "6c5c0a49-b589-431d-bae7-219122a9ec2c",
             "iss": "https://example.com/issuer",
@@ -1308,6 +1356,7 @@ mod tests {
                 false,
                 SDJWTSerializationFormat::Compact,
             )
+            .await
             .unwrap();
         let presentation = SDJWTHolder::new(
             Box::new(issuer_verifier()),
@@ -1315,13 +1364,15 @@ mod tests {
             sd_jwt.clone(),
             SDJWTSerializationFormat::Compact,
         )
+        .await
         .unwrap()
         .create_presentation(user_claims.as_object().unwrap().clone(), None, None)
+        .await
         .unwrap();
         assert_eq!(sd_jwt, presentation);
     }
-    #[test]
-    fn create_presentation_empty_object_as_disclosure_value() {
+    #[pollster::test]
+    async fn create_presentation_empty_object_as_disclosure_value() {
         let mut user_claims = json!({
             "sub": "6c5c0a49-b589-431d-bae7-219122a9ec2c",
             "iss": "https://example.com/issuer",
@@ -1343,6 +1394,7 @@ mod tests {
                 false,
                 SDJWTSerializationFormat::Compact,
             )
+            .await
             .unwrap();
         let issued = sd_jwt.clone();
         user_claims["address"] = Value::Object(Map::new());
@@ -1352,8 +1404,10 @@ mod tests {
             sd_jwt,
             SDJWTSerializationFormat::Compact,
         )
+        .await
         .unwrap()
         .create_presentation(user_claims.as_object().unwrap().clone(), None, None)
+        .await
         .unwrap();
 
         let mut parts: Vec<&str> = issued
@@ -1367,8 +1421,8 @@ mod tests {
         assert_eq!(expected, presentation);
     }
 
-    #[test]
-    fn create_presentation_for_arrayed_disclosures() {
+    #[pollster::test]
+    async fn create_presentation_for_arrayed_disclosures() {
         let mut user_claims = json!(
             {
               "sub": "6c5c0a49-b589-431d-bae7-219122a9ec2c",
@@ -1408,6 +1462,7 @@ mod tests {
                 false,
                 SDJWTSerializationFormat::Compact,
             )
+            .await
             .unwrap();
         // Choose what to reveal
         user_claims["addresses"] = Value::Array(vec![Value::Bool(true), Value::Bool(false)]);
@@ -1418,6 +1473,7 @@ mod tests {
         let presentation = SDJWTHolder::new_unverified(sd_jwt, SDJWTSerializationFormat::Compact)
             .unwrap()
             .create_presentation(user_claims.as_object().unwrap().clone(), None, None)
+            .await
             .unwrap();
         println!("{}", presentation);
         let mut issued_parts: HashSet<&str> = issued
@@ -1434,8 +1490,8 @@ mod tests {
         assert_eq!(union.len(), 3);
     }
 
-    #[test]
-    fn create_presentation_for_recursive_disclosures() {
+    #[pollster::test]
+    async fn create_presentation_for_recursive_disclosures() {
         // Input data used to create the SD-JWT and presentation fixtures,
         // can be used to debug in case the test fails:
 
@@ -1530,6 +1586,7 @@ mod tests {
         let presentation = SDJWTHolder::new_unverified(sd_jwt, SDJWTSerializationFormat::Compact)
             .unwrap()
             .create_presentation(revealed.as_object().unwrap().clone(), None, None)
+            .await
             .unwrap();
 
         let presentation: HashSet<_> = presentation

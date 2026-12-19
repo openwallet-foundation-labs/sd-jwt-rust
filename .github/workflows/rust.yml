@@ -22,6 +22,8 @@ jobs:
         run: cargo test --verbose
       - name: Run tests (AWS-LC)
         run: cargo test -F aws_lc_rs --no-default-features --verbose
+      - name: Build (sync)
+        run: cargo build --features sync --verbose
       - name: Build interop tool
         run: cargo build --manifest-path generate/Cargo.toml --verbose
 

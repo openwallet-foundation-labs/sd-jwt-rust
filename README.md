@@ -9,25 +9,29 @@ Note: the current version of the crate is 0.0.x, so the API should be considered
 Proposals about API improvements are highly appreciated.
 
 ```rust
-fn demo() {
+async fn demo() {
     let issuer_signer = Box::new(SDJWTSignerBuiltin::new(SDJWTKeyWithAlg::new(issuer_private_key, "ES256")).unwrap());
     let mut issuer = SDJWTIssuer::new(issuer_signer);
-    let sd_jwt = issuer.issue_sd_jwt(claims, ClaimsForSelectiveDisclosureStrategy::AllLevels, holder_jwk, add_decoy, SDJWTSerializationFormat::Compact).unwrap();
+    let sd_jwt = issuer.issue_sd_jwt(claims, ClaimsForSelectiveDisclosureStrategy::AllLevels, holder_jwk, add_decoy, SDJWTSerializationFormat::Compact).await.unwrap();
 
     let holder_verifier = Box::new(SDJWTSignatureVerifierBuiltin::new(&["ES256"], None)
         .with_issuer_verifying_key(SDJWTKeyWithAlg::new(issuer_public_key.clone(), "ES256")).unwrap());
     // `None`: no Key Binding signer, as this presentation has no Key Binding JWT.
-    let mut holder = SDJWTHolder::new(holder_verifier, None, sd_jwt, SDJWTSerializationFormat::Compact).unwrap();
-    let presentation = holder.create_presentation(claims_to_disclosure, None, None).unwrap();
+    let mut holder = SDJWTHolder::new(holder_verifier, None, sd_jwt, SDJWTSerializationFormat::Compact).await.unwrap();
+    let presentation = holder.create_presentation(claims_to_disclosure, None, None).await.unwrap();
 
     let verifier = Box::new(SDJWTSignatureVerifierBuiltin::new(&["ES256"], None)
         .with_issuer_verifying_key(SDJWTKeyWithAlg::new(issuer_public_key, "ES256")).unwrap());
-    let verified_claims = SDJWTVerifier::new(verifier, presentation, None, None, SDJWTSerializationFormat::Compact).unwrap()
+    let verified_claims = SDJWTVerifier::new(verifier, presentation, None, None, SDJWTSerializationFormat::Compact).await.unwrap()
                             .verified_claims;
 }
 ```
 
-See `tests/demos.rs` for more details;
+The API is asynchronous, so a signer or signature verifier may wait on a
+remote key service or a JavaScript promise. It needs no particular runtime.
+For a blocking API see [Synchronous API](#synchronous-api).
+
+See `tests/async_api.rs` and `tests/demos.rs` for more details;
 
 ### Custom signers and signature verifiers
 
@@ -40,30 +44,35 @@ signing/verification *operation* may cross the boundary — implement
 ```rust
 struct KeystoreSigner { /* handle to one keystore key */ }
 
+#[async_trait]
 impl SDJWTSigner for KeystoreSigner {
     fn header(&self) -> Result<SDJWTSignerHeader> {
         // JWS `alg` of the keystore-held key and, optionally, parameters
         // identifying it: `kid`, `x5c` or `jwk`.
         Ok(SDJWTSignerHeader::new("ES256").with_kid("issuer-key-1"))
     }
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
+    async fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
         // Sign the raw JWS signing input with the keystore-held key.
     }
 }
 
 struct KeystoreVerifier { /* trusted keys */ }
 
+#[async_trait]
 impl SDJWTSignatureVerifier for KeystoreVerifier {
     fn allowed_algs(&self, role: SDJWTSignatureRole) -> Result<Vec<String>> {
         // Algorithm allowlist (RFC 8725 §3.1): the library rejects any JWT
         // whose header `alg` is not listed here BEFORE calling `verify`.
     }
-    fn verify(&self, message: &[u8], signature: &[u8], request: &SDJWTKeyRequest) -> Result<()> {
+    async fn verify(&self, message: &[u8], signature: &[u8], request: &SDJWTKeyRequest) -> Result<()> {
         // Select and trust a key for the signer `request` describes.
         // `request.iss` / `kid` / `x5c` / `jwk` are UNVERIFIED input.
     }
 }
 ```
+
+`async_trait` is re-exported as `sd_jwt_rs::async_trait`. Both traits are also
+implemented for `Box<T>` and `Arc<T>`, so one signer can serve several Issuers.
 
 An Issuer takes a signer; a Verifier takes a signature verifier; a Holder takes
 a signature verifier for the Issuer signature and, to present with Key
@@ -98,13 +107,13 @@ optional, but the Verifier's signature verifier must tell the signers apart;
 the builtin one selects keys by `kid`:
 
 ```rust
-fn co_sign() {
-    let sd_jwt = issuer_1.issue_sd_jwt(claims, strategy, holder_jwk, false, SDJWTSerializationFormat::GeneralJson).unwrap();
+async fn co_sign() {
+    let sd_jwt = issuer_1.issue_sd_jwt(claims, strategy, holder_jwk, false, SDJWTSerializationFormat::GeneralJson).await.unwrap();
     // `issuer_2`'s signer is bound with `.with_kid("issuer-key-2")`.
-    let sd_jwt = issuer_2.add_signature(&sd_jwt).unwrap();
+    let sd_jwt = issuer_2.add_signature(&sd_jwt).await.unwrap();
 
     // A signature verifier with both keys pinned via `with_issuer_verifying_key_for_kid`.
-    let verifier = SDJWTVerifier::new(signature_verifier, presentation, aud, nonce, SDJWTSerializationFormat::GeneralJson).unwrap();
+    let verifier = SDJWTVerifier::new(signature_verifier, presentation, aud, nonce, SDJWTSerializationFormat::GeneralJson).await.unwrap();
 }
 ```
 
@@ -137,7 +146,7 @@ SD-JWT with another supported algorithm, configure the issuer before calling
 ```rust
 let mut issuer = SDJWTIssuer::new(issuer_signer)
     .with_digest_algorithm(SDJWTDigestAlgorithm::Sha384);
-let sd_jwt = issuer.issue_sd_jwt(claims, ClaimsForSelectiveDisclosureStrategy::AllLevels, holder_jwk, add_decoy, SDJWTSerializationFormat::Compact).unwrap();
+let sd_jwt = issuer.issue_sd_jwt(claims, ClaimsForSelectiveDisclosureStrategy::AllLevels, holder_jwk, add_decoy, SDJWTSerializationFormat::Compact).await.unwrap();
 ```
 
 `SDJWTDigestAlgorithm` supports `Sha256`, `Sha384`, and `Sha512`, corresponding to
@@ -165,7 +174,7 @@ let options = SDJWTVerifierOptions::default()
 let verifier = SDJWTVerifier::new_with_options(
     signature_verifier, presentation, Some(aud), Some(nonce),
     SDJWTSerializationFormat::Compact, options,
-)?;
+).await?;
 ```
 
 ### Claims that are always disclosed
@@ -197,6 +206,35 @@ For an array claim, give one entry per element, such as
 `{"nationalities": [false, true]}` to disclose only the second. Positions refer
 to the array as a Verifier sees it, so decoy digests are not counted.
 
+### Synchronous API
+
+With the `sync` feature, `sd_jwt_rs::sync` has non-async versions of
+`SDJWTIssuer`, `SDJWTHolder` and `SDJWTVerifier`, and of the `SDJWTSigner` and
+`SDJWTSignatureVerifier` traits, for signers and signature verifiers that
+never wait, such as a platform keystore called over FFI:
+
+```rust
+use sd_jwt_rs::sync::{SDJWTIssuer, SDJWTSigner};
+
+struct KeystoreSigner { /* handle to one keystore key */ }
+
+impl SDJWTSigner for KeystoreSigner {
+    fn header(&self) -> Result<SDJWTSignerHeader> { /* ... */ }
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>> { /* ... */ }
+}
+
+let sd_jwt = SDJWTIssuer::new(Box::new(KeystoreSigner { /* ... */ }))
+    .issue_sd_jwt(claims, strategy, holder_jwk, false, SDJWTSerializationFormat::Compact)?;
+```
+
+It shares all its code with the asynchronous API and needs no runtime: a
+provider that never waits lets every call finish at once.
+`SDJWTSignerBuiltin` and `SDJWTSignatureVerifierBuiltin` work with both APIs,
+and `sync::AsAsync(provider)` lets a synchronous signer or signature verifier
+be used with the asynchronous one. The traits have the same names in both
+APIs, so import only the family you use; with both in scope, call a builtin's
+method as `sync::SDJWTSigner::sign(&signer, message)`.
+
 ### WebAssembly
 
 The crate builds for `wasm32-unknown-unknown` with no extra features or
@@ -207,10 +245,12 @@ runtime) are not supported on that target. On `wasm32-unknown-unknown`:
 
 - Randomness for salts and the current time come from the JavaScript host.
 - Only the default `rust_crypto` backend is supported; `aws_lc_rs` is not.
-- `SDJWTSigner` and `SDJWTSignatureVerifier` do not require `Send + Sync`, so
-  an implementation may hold handles to JavaScript objects. As a result
-  `SDJWTIssuer`, `SDJWTHolder` and `SDJWTVerifier` are not `Send` or `Sync`
-  there. On every other target all of them still are.
+- `SDJWTSigner` and `SDJWTSignatureVerifier` do not require `Send + Sync`, and
+  their futures need not be `Send`, so an implementation may hold handles to
+  JavaScript objects and await promises. Implement them with
+  `#[async_trait(?Send)]` there. As a result `SDJWTIssuer`, `SDJWTHolder` and
+  `SDJWTVerifier` are not `Send` or `Sync` on that target. On every other
+  target all of them are, and so are the futures their methods return.
 
 The wasm tests run under Node.js with
 [wasm-pack](https://rustwasm.github.io/wasm-pack/):
@@ -239,7 +279,7 @@ See [Generate tool README](./generate/README.md) document.
 
 ## External Dependencies
 
-Dual license (MIT/Apache 2.0) dependencies: [base64](https://crates.io/crates/base64), [lazy_static](https://crates.io/crates/lazy_static) [log](https://crates.io/crates/log), [serde](https://crates.io/crates/serde), [serde_json](https://crates.io/crates/serde_json), [sha2](https://crates.io/crates/sha2), [rand](https://crates.io/crates/rand), [hmac](https://crates.io/crates/hmac), [thiserror](https://crates.io/crates/thiserror).
+Dual license (MIT/Apache 2.0) dependencies: [async-trait](https://crates.io/crates/async-trait), [base64](https://crates.io/crates/base64), [lazy_static](https://crates.io/crates/lazy_static) [log](https://crates.io/crates/log), [serde](https://crates.io/crates/serde), [serde_json](https://crates.io/crates/serde_json), [sha2](https://crates.io/crates/sha2), [rand](https://crates.io/crates/rand), [hmac](https://crates.io/crates/hmac), [thiserror](https://crates.io/crates/thiserror).
 MIT license dependencies: [jsonwebtoken](https://crates.io/crates/jsonwebtoken), [strum](https://crates.io/crates/strum)
 
 Note: the list of dependencies may be changed in the future.
