@@ -89,6 +89,14 @@ pub(crate) struct ProtectedHeader {
     x5c: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     jwk: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jku: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    x5u: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    x5t: Option<String>,
+    #[serde(rename = "x5t#S256", skip_serializing_if = "Option::is_none")]
+    x5t_s256: Option<String>,
 }
 
 impl ProtectedHeader {
@@ -100,6 +108,10 @@ impl ProtectedHeader {
             kid: None,
             x5c: None,
             jwk: None,
+            jku: None,
+            x5u: None,
+            x5t: None,
+            x5t_s256: None,
         })
     }
 
@@ -122,6 +134,10 @@ impl ProtectedHeader {
                 )),
             })
             .transpose()?;
+        header.jku = signer.jku;
+        header.x5u = signer.x5u;
+        header.x5t = signer.x5t;
+        header.x5t_s256 = signer.x5t_s256;
         Ok(header)
     }
 
@@ -135,6 +151,22 @@ impl ProtectedHeader {
 
     pub(crate) fn kid(&self) -> Option<&str> {
         self.kid.as_deref()
+    }
+
+    pub(crate) fn jku(&self) -> Option<&str> {
+        self.jku.as_deref()
+    }
+
+    pub(crate) fn x5u(&self) -> Option<&str> {
+        self.x5u.as_deref()
+    }
+
+    pub(crate) fn x5t(&self) -> Option<&str> {
+        self.x5t.as_deref()
+    }
+
+    pub(crate) fn x5t_s256(&self) -> Option<&str> {
+        self.x5t_s256.as_deref()
     }
 
     /// The `jwk` as a JSON string, as [SDJWTKeyRequest] carries it.
@@ -294,7 +326,20 @@ impl SDJWTCommon {
                 ))
             }
         };
+        protected.jku = Self::string_header_param(&header, "jku")?;
+        protected.x5u = Self::string_header_param(&header, "x5u")?;
+        protected.x5t = Self::string_header_param(&header, "x5t")?;
+        protected.x5t_s256 = Self::string_header_param(&header, "x5t#S256")?;
         Ok(protected)
+    }
+
+    /// A header parameter that, when present, must be a string.
+    fn string_header_param(header: &Value, name: &str) -> Result<Option<String>> {
+        match header.get(name) {
+            None => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(Error::InvalidInput(format!("`{name}` must be a string"))),
+        }
     }
 
     /// The key request for one Issuer signature (`jwt` in compact form).
@@ -320,6 +365,10 @@ impl SDJWTCommon {
             alg: header.alg().to_owned(),
             x5c: header.x5c_der()?,
             jwk: header.jwk_json(),
+            jku: header.jku().map(str::to_owned),
+            x5u: header.x5u().map(str::to_owned),
+            x5t: header.x5t().map(str::to_owned),
+            x5t_s256: header.x5t_s256().map(str::to_owned),
         })
     }
 

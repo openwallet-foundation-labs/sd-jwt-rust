@@ -48,6 +48,16 @@ pub struct SDJWTKeyRequest {
     /// [SDJWTSignatureRole::KeyBindingJwt] the Holder's key from the verified
     /// Issuer payload's `cnf`.
     pub jwk: Option<String>,
+    /// `jku` (JWK Set URL) from the protected header.
+    pub jku: Option<String>,
+    /// `x5u` (X.509 URL) from the protected header.
+    pub x5u: Option<String>,
+    /// `x5t` (X.509 certificate SHA-1 thumbprint, base64url) from the
+    /// protected header.
+    pub x5t: Option<String>,
+    /// `x5t#S256` (X.509 certificate SHA-256 thumbprint, base64url) from the
+    /// protected header.
+    pub x5t_s256: Option<String>,
 }
 
 /// Signs JWSs with one key, so key storage and crypto can live outside the
@@ -80,6 +90,14 @@ pub struct SDJWTSignerHeader {
     pub x5c: Option<Vec<Vec<u8>>>,
     /// Public key of the signing key.
     pub jwk: Option<Jwk>,
+    /// `jku`: URL of a JWK Set containing the signing key.
+    pub jku: Option<String>,
+    /// `x5u`: URL of the signing key's X.509 certificate or chain.
+    pub x5u: Option<String>,
+    /// `x5t`: base64url SHA-1 thumbprint of the signing key's certificate.
+    pub x5t: Option<String>,
+    /// `x5t#S256`: base64url SHA-256 thumbprint of the signing key's certificate.
+    pub x5t_s256: Option<String>,
 }
 
 impl SDJWTSignerHeader {
@@ -90,6 +108,10 @@ impl SDJWTSignerHeader {
             kid: None,
             x5c: None,
             jwk: None,
+            jku: None,
+            x5u: None,
+            x5t: None,
+            x5t_s256: None,
         }
     }
 
@@ -108,6 +130,31 @@ impl SDJWTSignerHeader {
     /// Identify the key by its public JWK.
     pub fn with_jwk(mut self, jwk: Jwk) -> Self {
         self.jwk = Some(jwk);
+        self
+    }
+
+    /// Point to a JWK Set containing the key (`jku`).
+    pub fn with_jku(mut self, jku: &str) -> Self {
+        self.jku = Some(jku.to_owned());
+        self
+    }
+
+    /// Point to the key's X.509 certificate or chain (`x5u`).
+    pub fn with_x5u(mut self, x5u: &str) -> Self {
+        self.x5u = Some(x5u.to_owned());
+        self
+    }
+
+    /// Identify the key by its certificate's base64url SHA-1 thumbprint (`x5t`).
+    pub fn with_x5t(mut self, x5t: &str) -> Self {
+        self.x5t = Some(x5t.to_owned());
+        self
+    }
+
+    /// Identify the key by its certificate's base64url SHA-256 thumbprint
+    /// (`x5t#S256`).
+    pub fn with_x5t_s256(mut self, x5t_s256: &str) -> Self {
+        self.x5t_s256 = Some(x5t_s256.to_owned());
         self
     }
 }
@@ -181,6 +228,30 @@ impl SDJWTSignerBuiltin {
     /// Write `jwk` to the protected header of every JWS this signer signs.
     pub fn with_jwk(mut self, jwk: Jwk) -> Self {
         self.header = self.header.with_jwk(jwk);
+        self
+    }
+
+    /// Write `jku` to the protected header of every JWS this signer signs.
+    pub fn with_jku(mut self, jku: &str) -> Self {
+        self.header = self.header.with_jku(jku);
+        self
+    }
+
+    /// Write `x5u` to the protected header of every JWS this signer signs.
+    pub fn with_x5u(mut self, x5u: &str) -> Self {
+        self.header = self.header.with_x5u(x5u);
+        self
+    }
+
+    /// Write `x5t` to the protected header of every JWS this signer signs.
+    pub fn with_x5t(mut self, x5t: &str) -> Self {
+        self.header = self.header.with_x5t(x5t);
+        self
+    }
+
+    /// Write `x5t#S256` to the protected header of every JWS this signer signs.
+    pub fn with_x5t_s256(mut self, x5t_s256: &str) -> Self {
+        self.header = self.header.with_x5t_s256(x5t_s256);
         self
     }
 }
@@ -480,6 +551,10 @@ mod tests {
             alg: alg.to_owned(),
             x5c: None,
             jwk: None,
+            jku: None,
+            x5u: None,
+            x5t: None,
+            x5t_s256: None,
         }
     }
 
