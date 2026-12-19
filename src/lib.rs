@@ -8,11 +8,16 @@ use crate::utils::{
     now_seconds, numeric_date,
 };
 
+pub use async_trait::async_trait;
+#[cfg(feature = "delegate")]
+pub use delegate::ChainBindingMode;
 use error::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use strum::Display;
+#[cfg(feature = "delegate")]
+pub use verifier::SDJWTVerifiedDelegation;
 pub use {
     crypto_provider::{
         SDJWTKeyRequest, SDJWTKeyWithAlg, SDJWTSignatureRole, SDJWTSignatureVerifier,
@@ -27,11 +32,15 @@ pub use {
 };
 
 pub mod crypto_provider;
+#[cfg(feature = "delegate")]
+mod delegate;
 pub mod digest;
 mod disclosure;
 pub mod error;
 pub mod holder;
 pub mod issuer;
+#[cfg(feature = "sync")]
+pub mod sync;
 pub mod utils;
 pub mod verifier;
 
@@ -50,6 +59,22 @@ const JWT_SEPARATOR: &str = ".";
 const CNF_KEY: &str = "cnf";
 const JWK_KEY: &str = "jwk";
 const CRIT_KEY: &str = "crit";
+#[cfg(feature = "delegate")]
+const KB_SD_JWT_TYP_HEADER: &str = "kb+sd-jwt";
+#[cfg(feature = "delegate")]
+const KB_SD_JWT_KB_TYP_HEADER: &str = "kb-sd-jwt+kb";
+#[cfg(feature = "delegate")]
+const ISSUER_JWT_HASH_KEY: &str = "issuer_jwt_hash";
+#[cfg(feature = "delegate")]
+const DELEGATE_PAYLOAD_KEY: &str = "delegate_payload";
+
+/// The most links a delegation chain may have.
+#[cfg(feature = "delegate")]
+pub const MAX_DELEGATION_DEPTH: usize = 32;
+
+/// The most Delegate Payload alternatives one link may have.
+#[cfg(feature = "delegate")]
+pub const MAX_DELEGATE_ALTERNATIVES: usize = 32;
 
 #[derive(Debug)]
 #[allow(dead_code)]
@@ -226,6 +251,8 @@ pub(crate) struct SDJWTCommon {
     hash_to_disclosure: HashMap<String, String>,
     input_disclosures: Vec<String>,
     digest_algorithm: SDJWTDigestAlgorithm,
+    #[cfg(feature = "delegate")]
+    pub(crate) delegation_chain: Option<delegate::DelegationChain>,
 }
 
 #[derive(Default, Serialize, Deserialize, Clone, Eq, PartialEq, Debug)]
@@ -378,7 +405,7 @@ impl SDJWTCommon {
     /// verifier's algorithm allowlist (RFC 8725 §3.1) before invoking
     /// `verify`, so the (attacker-controlled) header `alg` can never select
     /// the verification algorithm regardless of the verifier implementation.
-    fn verify_compact_jws(
+    async fn verify_compact_jws(
         jwt: &str,
         request: &SDJWTKeyRequest,
         signature_verifier: &dyn SDJWTSignatureVerifier,
@@ -397,46 +424,56 @@ impl SDJWTCommon {
         let (protected, payload, signature) = Self::split_jwt(jwt)?;
         let message = format!("{protected}.{payload}");
         let signature = base64url_decode(&signature)?;
-        signature_verifier.verify(message.as_bytes(), &signature, request)?;
+        signature_verifier
+            .verify(message.as_bytes(), &signature, request)
+            .await?;
         jwt_payload_decode(&payload)
     }
 
-    /// Process the Issuer-signed JWT and return its payload claims.
-    ///
-    /// Every signature's protected header is first checked — `alg` rejection
-    /// (via `build_key_request`) and decoding — before any signature-verifier
-    /// call; such failures reject the input under every
-    /// `signature_policy`. Only the cryptographic checks are subject to the
-    /// policy. They are gated on a signature verifier, so a Holder may opt out of
-    /// signature verification with `None` while the library still rejects a
-    /// malformed or expired Issuer JWT.
-    fn process_issuer_jwt(
+    /// Verifies the Issuer signatures under `signature_policy` and returns the claims.
+    async fn process_issuer_jwt(
         &self,
-        signature_verifier: Option<&dyn SDJWTSignatureVerifier>,
+        signature_verifier: &dyn SDJWTSignatureVerifier,
         signature_policy: SDJWTSignaturePolicy,
     ) -> Result<Map<String, Value>> {
-        let sd_jwt = self
-            .unverified_sd_jwt
-            .as_ref()
-            .ok_or(Error::InvalidState("Cannot reference jwt".to_string()))?;
-        let (_, payload, _) = Self::split_jwt(sd_jwt)?;
-        let signatures = self
-            .signatures
+        let signatures = self.issuer_signature_requests()?;
+        Self::verify_issuer_signatures(&signatures, signature_verifier, signature_policy).await?;
+        self.issuer_claims()
+    }
+
+    /// Like [Self::process_issuer_jwt], without verifying any signature.
+    fn process_issuer_jwt_unverified(&self) -> Result<Map<String, Value>> {
+        self.issuer_signature_requests()?;
+        self.issuer_claims()
+    }
+
+    /// Each Issuer signature as a compact JWS with its key request.
+    fn issuer_signature_requests(&self) -> Result<Vec<(String, SDJWTKeyRequest)>> {
+        let (_, payload, _) = Self::split_jwt(self.issuer_jwt()?)?;
+        self.signatures
             .iter()
             .map(|signature| {
                 let jwt = format!("{}.{payload}.{}", signature.protected, signature.signature);
                 let request = self.build_key_request(&jwt, signature.header.kid.as_deref())?;
                 Ok((jwt, request))
             })
-            .collect::<Result<Vec<_>>>()?;
-        if let Some(signature_verifier) = signature_verifier {
-            Self::verify_issuer_signatures(&signatures, signature_verifier, signature_policy)?;
-        }
+            .collect()
+    }
+
+    /// The Issuer-signed JWT's payload claims, with `exp` and `nbf` checked.
+    fn issuer_claims(&self) -> Result<Map<String, Value>> {
+        let (_, payload, _) = Self::split_jwt(self.issuer_jwt()?)?;
         let claims = jwt_payload_decode(&payload)?;
         // A present `aud` in the Issuer-signed JWT is deliberately not checked
         // here: `expected_aud` applies to the Key Binding JWT.
         Self::check_validity_period(&claims)?;
         Ok(claims)
+    }
+
+    fn issuer_jwt(&self) -> Result<&String> {
+        self.unverified_sd_jwt
+            .as_ref()
+            .ok_or(Error::InvalidState("Cannot reference jwt".to_string()))
     }
 
     /// Verify the Issuer signatures under `signature_policy`.
@@ -445,14 +482,14 @@ impl SDJWTCommon {
     /// signatures are not offered to `signature_verifier` — and if none
     /// verifies, a single signature's error is returned unchanged while
     /// several are combined into one [Error::InvalidInput].
-    fn verify_issuer_signatures(
+    async fn verify_issuer_signatures(
         signatures: &[(String, SDJWTKeyRequest)],
         signature_verifier: &dyn SDJWTSignatureVerifier,
         signature_policy: SDJWTSignaturePolicy,
     ) -> Result<()> {
         let mut failures = Vec::new();
         for (index, (jwt, request)) in signatures.iter().enumerate() {
-            match Self::verify_compact_jws(jwt, request, signature_verifier) {
+            match Self::verify_compact_jws(jwt, request, signature_verifier).await {
                 Ok(_) if signature_policy == SDJWTSignaturePolicy::Any => return Ok(()),
                 Ok(_) => {}
                 Err(err) if signature_policy == SDJWTSignaturePolicy::All => return Err(err),
@@ -568,6 +605,11 @@ impl SDJWTCommon {
     }
 
     fn parse_compact_sd_jwt(&mut self, sd_jwt_with_disclosures: String) -> Result<()> {
+        #[cfg(feature = "delegate")]
+        if let Some(chain) = delegate::DelegationChain::try_parse_compact(&sd_jwt_with_disclosures)?
+        {
+            return self.set_delegation_chain(chain);
+        }
         let parts: Vec<&str> = sd_jwt_with_disclosures
             .split(COMBINED_SERIALIZATION_FORMAT_SEPARATOR)
             .collect();
@@ -611,6 +653,23 @@ impl SDJWTCommon {
             signature,
             header: SDJWTUnprotectedHeader::default(),
         }];
+        Ok(())
+    }
+
+    #[cfg(feature = "delegate")]
+    fn set_delegation_chain(&mut self, chain: delegate::DelegationChain) -> Result<()> {
+        let (protected, payload, signature) = Self::split_jwt(&chain.issuer_jwt)?;
+        self.unverified_input_sd_jwt_payload = Some(jwt_payload_decode(&payload)?);
+        self.signatures = vec![SDJWTGeneralJsonSignature {
+            protected,
+            signature,
+            header: SDJWTUnprotectedHeader::default(),
+        }];
+        self.unverified_input_key_binding_jwt = chain.trailing_kb_jwt.clone();
+        // Each link's Disclosures are resolved with that link's own `_sd_alg`.
+        self.input_disclosures = chain.issuer_disclosures.clone();
+        self.unverified_sd_jwt = Some(chain.issuer_jwt.clone());
+        self.delegation_chain = Some(chain);
         Ok(())
     }
 
@@ -674,6 +733,30 @@ impl SDJWTCommon {
         self.unverified_sd_jwt = Some(format!("{}.{payload}.{}", first.protected, first.signature));
         self.unverified_input_sd_jwt_payload = Some(jwt_payload_decode(&payload)?);
         self.signatures = signatures;
+        #[cfg(feature = "delegate")]
+        self.reject_json_chain()?;
+        Ok(())
+    }
+
+    /// Fails if the JWS JSON input carries a delegation chain, which is only supported in Compact.
+    #[cfg(feature = "delegate")]
+    fn reject_json_chain(&self) -> Result<()> {
+        // A JSON chain nests the next component in `kb_jwt`; a Compact one would put JWTs or `~` there.
+        let nested = self
+            .unverified_input_key_binding_jwt
+            .as_deref()
+            .is_some_and(|kb_jwt| {
+                kb_jwt.trim_start().starts_with('{')
+                    || kb_jwt.contains(COMBINED_SERIALIZATION_FORMAT_SEPARATOR)
+            });
+        let jwt_in_disclosures = self.input_disclosures.iter().any(|d| {
+            d.contains(JWT_SEPARATOR) || d.contains(COMBINED_SERIALIZATION_FORMAT_SEPARATOR)
+        });
+        if nested || jwt_in_disclosures {
+            return Err(Error::InvalidInput(
+                delegate::JSON_CHAIN_UNSUPPORTED.to_string(),
+            ));
+        }
         Ok(())
     }
 

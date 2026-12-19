@@ -12,10 +12,9 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::utils::funcs::{load_salts, parse_sdjwt_paylod};
 use clap::Parser;
 use jsonwebtoken::{DecodingKey, EncodingKey};
-use sd_jwt_rs::holder::SDJWTHolder;
-use sd_jwt_rs::issuer::{ClaimsForSelectiveDisclosureStrategy, SDJWTIssuer};
+use sd_jwt_rs::issuer::ClaimsForSelectiveDisclosureStrategy;
+use sd_jwt_rs::sync::{SDJWTHolder, SDJWTIssuer, SDJWTVerifier};
 use sd_jwt_rs::utils::base64url_decode;
-use sd_jwt_rs::verifier::SDJWTVerifier;
 use sd_jwt_rs::{
     KbJwtIatWindow, SDJWTSerializationFormat, SDJWTSignaturePolicy, SDJWTVerifierOptions,
 };
