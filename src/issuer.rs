@@ -325,7 +325,6 @@ impl SDJWTIssuer {
                 // §4.1.2, RFC 7800 §3) is kept as the caller wrote it.
                 Some(cnf) => {
                     if let Some(cnf_jwk) = cnf.get(JWK_KEY) {
-                        // Only the key parameters are compared, not `kid`, `alg` or other members.
                         let same_key = serde_json::from_value::<Jwk>(cnf_jwk.clone())
                             .is_ok_and(|cnf_jwk| cnf_jwk.algorithm == holder_key.algorithm);
                         if !same_key {
