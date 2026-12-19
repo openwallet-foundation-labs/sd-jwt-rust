@@ -109,8 +109,10 @@ fn co_sign() {
 ```
 
 `SDJWTVerifier::new` and `SDJWTHolder::new` require every signature present
-to verify. `new_with_policy(.., SDJWTSignaturePolicy::Any)` accepts the
-SD-JWT when at least one does, for a party that trusts only some of the
+to verify. `SDJWTHolder::new_with_policy(.., SDJWTSignaturePolicy::Any)`, and
+`SDJWTVerifier::new_with_options` with
+`SDJWTVerifierOptions::default().with_signature_policy(SDJWTSignaturePolicy::Any)`,
+accept the SD-JWT when at least one does, for a party that trusts only some of the
 Issuers; it stops at the first signature that verifies. A signature whose
 `alg` is outside the verifier's allowlist counts as a failed signature, so
 `Any` skips a co-signer using an unsupported algorithm. When several
@@ -146,6 +148,25 @@ When `_sd_alg` is absent, they use SHA-256 as required by
 [RFC 9901 §4.1.1](https://www.rfc-editor.org/rfc/rfc9901.html#section-4.1.1).
 The digest algorithm is independent of the JWS signature algorithm (`alg`,
 such as `ES256`), which is selected by the signer.
+
+### Key Binding JWT freshness
+
+When a presentation carries a Key Binding JWT, the Verifier checks that its
+`iat` is within an acceptable window of its own clock (RFC 9901 §7.3 step 5e).
+By default the Key Binding JWT may be at most 5 minutes old and at most 60
+seconds in the future. Use `SDJWTVerifier::new_with_options` to set a
+different window:
+
+```rust
+use std::time::Duration;
+
+let options = SDJWTVerifierOptions::default()
+    .with_kb_iat_window(KbJwtIatWindow::new(Duration::from_secs(30), Duration::from_secs(5)));
+let verifier = SDJWTVerifier::new_with_options(
+    signature_verifier, presentation, Some(aud), Some(nonce),
+    SDJWTSerializationFormat::Compact, options,
+)?;
+```
 
 ## Repository structure
 
