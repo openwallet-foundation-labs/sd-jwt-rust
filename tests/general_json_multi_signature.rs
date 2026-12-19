@@ -16,13 +16,14 @@ use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey};
 use sd_jwt_rs::error::Error;
 use sd_jwt_rs::issuer::ClaimsForSelectiveDisclosureStrategy;
 use sd_jwt_rs::{
-    SDJWTHolder, SDJWTIssuer, SDJWTKeyRequest, SDJWTKeyWithAlg, SDJWTSerializationFormat,
-    SDJWTSignaturePolicy, SDJWTSignatureRole, SDJWTSignatureVerifier,
+    KbJwtIatWindow, SDJWTHolder, SDJWTIssuer, SDJWTKeyRequest, SDJWTKeyWithAlg,
+    SDJWTSerializationFormat, SDJWTSignaturePolicy, SDJWTSignatureRole, SDJWTSignatureVerifier,
     SDJWTSignatureVerifierBuiltin, SDJWTSigner, SDJWTSignerBuiltin, SDJWTVerifier,
-    DEFAULT_SIGNING_ALG,
+    SDJWTVerifierOptions, DEFAULT_SIGNING_ALG,
 };
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 mod utils;
 
@@ -81,14 +82,22 @@ fn verify(
     kids: &[&str],
     policy: SDJWTSignaturePolicy,
 ) -> sd_jwt_rs::error::Result<SDJWTVerifier> {
-    SDJWTVerifier::new_with_policy(
+    SDJWTVerifier::new_with_options(
         verifier(kids),
         presentation.to_owned(),
         Some(AUD.to_owned()),
         Some(NONCE.to_owned()),
         SDJWTSerializationFormat::GeneralJson,
-        policy,
+        fixture_options(policy),
     )
+}
+
+/// The RFC 9901 example carries a Key Binding JWT with a fixed `iat`, so the
+/// freshness window is opened fully for it.
+fn fixture_options(policy: SDJWTSignaturePolicy) -> SDJWTVerifierOptions {
+    SDJWTVerifierOptions::default()
+        .with_signature_policy(policy)
+        .with_kb_iat_window(KbJwtIatWindow::new(Duration::MAX, Duration::from_secs(60)))
 }
 
 /// An SD-JWT issued with `K1` and co-signed with `K2`.
@@ -488,13 +497,13 @@ impl SDJWTSignatureVerifier for Recording {
 /// Issuer signature requests offered to the verifier.
 fn offered_requests(sd_jwt: &str, policy: SDJWTSignaturePolicy) -> Vec<SDJWTKeyRequest> {
     let offered = Arc::new(Mutex::new(Vec::new()));
-    SDJWTVerifier::new_with_policy(
+    SDJWTVerifier::new_with_options(
         Box::new(Recording(verifier(&[K1, K2]), offered.clone())),
         sd_jwt.to_owned(),
         Some(AUD.to_owned()),
         Some(NONCE.to_owned()),
         SDJWTSerializationFormat::GeneralJson,
-        policy,
+        fixture_options(policy),
     )
     .unwrap();
     let offered = offered.lock().unwrap().clone();

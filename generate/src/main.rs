@@ -16,10 +16,13 @@ use sd_jwt_rs::holder::SDJWTHolder;
 use sd_jwt_rs::issuer::{ClaimsForSelectiveDisclosureStrategy, SDJWTIssuer};
 use sd_jwt_rs::utils::base64url_decode;
 use sd_jwt_rs::verifier::SDJWTVerifier;
+use sd_jwt_rs::{
+    KbJwtIatWindow, SDJWTSerializationFormat, SDJWTSignaturePolicy, SDJWTVerifierOptions,
+};
 use sd_jwt_rs::{SDJWTKeyWithAlg, SDJWTSignatureVerifierBuiltin, SDJWTSignerBuiltin};
-use sd_jwt_rs::{SDJWTSerializationFormat, SDJWTSignaturePolicy};
 use serde_json::{Number, Value};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use types::cli::{Cli, GenerateType, Reference};
 use types::settings::{Key, Settings};
 use types::specification::Specification;
@@ -113,7 +116,7 @@ fn generate_and_check(
         serialization_format.clone(),
         key_binding,
         issuer_keys,
-        SDJWTSignaturePolicy::All,
+        SDJWTVerifierOptions::default(),
     )
     .unwrap()
     .verified_claims;
@@ -192,7 +195,7 @@ fn check_reference_json(
         serialization_format.clone(),
         key_binding,
         issuer_keys,
-        SDJWTSignaturePolicy::All,
+        reference_options(SDJWTSignaturePolicy::All),
     )
     .unwrap();
     compare_verified_claims(loaded_verified_claims, &verified.verified_claims)?;
@@ -208,7 +211,7 @@ fn check_reference_json(
                 serialization_format.clone(),
                 key_binding,
                 first_key_only,
-                policy,
+                reference_options(policy),
             )
         };
         if verify_with(SDJWTSignaturePolicy::All).is_ok() {
@@ -382,17 +385,24 @@ fn verify_presentation(
     serialization_format: SDJWTSerializationFormat,
     key_binding: bool,
     issuer_keys: &[Key],
-    signature_policy: SDJWTSignaturePolicy,
+    options: SDJWTVerifierOptions,
 ) -> sd_jwt_rs::error::Result<SDJWTVerifier> {
     let (nonce, aud) = key_binding_params(settings, key_binding);
-    SDJWTVerifier::new_with_policy(
+    SDJWTVerifier::new_with_options(
         Box::new(signature_verifier(issuer_keys)),
         presentation.to_string(),
         aud,
         nonce,
         serialization_format,
-        signature_policy,
+        options,
     )
+}
+
+/// Reference artifacts are verified after they were generated, so their Key Binding JWT may be of any age.
+fn reference_options(signature_policy: SDJWTSignaturePolicy) -> SDJWTVerifierOptions {
+    SDJWTVerifierOptions::default()
+        .with_signature_policy(signature_policy)
+        .with_kb_iat_window(KbJwtIatWindow::new(Duration::MAX, Duration::from_secs(60)))
 }
 
 /// `(nonce, aud)` of the Key Binding JWT, when the spec asks for one.

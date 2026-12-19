@@ -23,7 +23,7 @@ pub use {
     issuer::ClaimsForSelectiveDisclosureStrategy,
     issuer::SDJWTIssuer,
     utils::{MaybeSend, MaybeSync},
-    verifier::SDJWTVerifier,
+    verifier::{KbJwtIatWindow, SDJWTVerifier, SDJWTVerifierOptions},
 };
 
 pub mod crypto_provider;
