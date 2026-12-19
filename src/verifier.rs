@@ -83,6 +83,9 @@ pub struct SDJWTVerifierOptions {
     pub signature_policy: SDJWTSignaturePolicy,
     /// The acceptable window for the Key Binding JWT's `iat`.
     pub kb_iat_window: KbJwtIatWindow,
+    /// Root claims the processed Issuer payload must contain (RFC 9901 §9.7);
+    /// Delegate Payloads are not covered.
+    pub required_claims: Vec<String>,
     /// Whether a Delegate SD-JWT is verified as a chain; when `false` (the default) it is rejected.
     #[cfg(feature = "delegate")]
     pub accept_delegation: bool,
@@ -96,6 +99,16 @@ impl SDJWTVerifierOptions {
 
     pub fn with_kb_iat_window(mut self, kb_iat_window: KbJwtIatWindow) -> Self {
         self.kb_iat_window = kb_iat_window;
+        self
+    }
+
+    /// Reject a presentation whose processed payload lacks any of these root
+    /// claims, whether it was never there or its Disclosure was withheld.
+    pub fn with_required_claims(mut self, required_claims: &[&str]) -> Self {
+        self.required_claims = required_claims
+            .iter()
+            .map(|&claim| claim.to_owned())
+            .collect();
         self
     }
 
@@ -398,7 +411,7 @@ impl SDJWTVerifier {
             .and_then(Value::as_object)
             .cloned();
         self.verified_claims = self.extract_sd_claims()?;
-        Ok(())
+        self.check_processed_payload(&options.required_claims)
     }
 
     /// Verifies the Issuer component and every link of `chain`; `open` allows several alternatives per link.
@@ -542,6 +555,23 @@ impl SDJWTVerifier {
             }
         }
         Err(failed(reasons.join("; ")))
+    }
+
+    /// RFC 9901 §7.1 step 6 and §9.7, on the payload with the Disclosures applied.
+    fn check_processed_payload(&self, required_claims: &[String]) -> Result<()> {
+        let claims = self.verified_claims.as_object().ok_or_else(|| {
+            Error::InvalidState("processed payload is not a JSON object".to_string())
+        })?;
+        SDJWTCommon::check_validity_period(claims)?;
+        if let Some(missing) = required_claims
+            .iter()
+            .find(|claim| !claims.contains_key(claim.as_str()))
+        {
+            return Err(Error::InvalidInput(format!(
+                "Required claim `{missing}` is missing"
+            )));
+        }
+        Ok(())
     }
 
     async fn verify_key_binding_jwt(
@@ -2777,6 +2807,114 @@ mod tests {
         )
         .await;
         assert!(result.is_ok(), "verifier rejected `exp`-less SD-JWT");
+    }
+
+    /// A compact SD-JWT, signed by the test Issuer key, whose root claims
+    /// `disclosed` are each in their own Disclosure, followed by the
+    /// Disclosures listed in `presented` (indexes into `disclosed`).
+    fn sd_jwt_with_disclosed_claims(disclosed: &[(&str, Value)], presented: &[usize]) -> String {
+        use crate::utils::base64_hash;
+        let disclosures: Vec<String> = disclosed
+            .iter()
+            .map(|(name, value)| {
+                base64url_encode(json!(["c2FsdA", name, value]).to_string().as_bytes())
+            })
+            .collect();
+        let digests: Vec<String> = disclosures
+            .iter()
+            .map(|disclosure| base64_hash(disclosure.as_bytes()))
+            .collect();
+        let payload = json!({
+            "iss": "https://example.com/issuer",
+            "_sd": digests,
+            "_sd_alg": "sha-256",
+        });
+        let signed = jsonwebtoken::encode(
+            &Header::new(Algorithm::ES256),
+            &payload,
+            &es256_signing_key(),
+        )
+        .unwrap();
+        let mut sd_jwt = signed;
+        for index in presented {
+            sd_jwt.push('~');
+            sd_jwt.push_str(&disclosures[*index]);
+        }
+        sd_jwt.push('~');
+        sd_jwt
+    }
+
+    async fn verify_compact(
+        sd_jwt: String,
+        options: SDJWTVerifierOptions,
+    ) -> Result<SDJWTVerifier> {
+        SDJWTVerifier::new_with_options(
+            verifier_signature_verifier(),
+            sd_jwt,
+            None,
+            None,
+            SDJWTSerializationFormat::Compact,
+            options,
+        )
+        .await
+    }
+
+    fn assert_invalid_input<T>(result: Result<T>, needle: &str) {
+        match result {
+            Err(Error::InvalidInput(message)) => {
+                assert!(message.contains(needle), "got: {message}")
+            }
+            Err(other) => panic!("expected InvalidInput containing {needle:?}, got: {other}"),
+            Ok(_) => panic!("expected InvalidInput containing {needle:?}, got Ok"),
+        }
+    }
+
+    #[pollster::test]
+    async fn reject_selectively_disclosed_expired_exp() {
+        // RFC 9901 §7.1 step 6: validity is checked on the processed payload.
+        let sd_jwt = sd_jwt_with_disclosed_claims(&[("exp", json!(1683000300))], &[0]);
+        assert_invalid_input(verify_compact(sd_jwt, Default::default()).await, "expired");
+    }
+
+    #[pollster::test]
+    async fn reject_selectively_disclosed_future_nbf() {
+        let sd_jwt = sd_jwt_with_disclosed_claims(&[("nbf", json!(9999999999u64))], &[0]);
+        assert_invalid_input(
+            verify_compact(sd_jwt, Default::default()).await,
+            "not yet valid",
+        );
+    }
+
+    #[pollster::test]
+    async fn accept_selectively_disclosed_valid_exp() {
+        let sd_jwt = sd_jwt_with_disclosed_claims(&[("exp", json!(9999999999u64))], &[0]);
+        let verifier = verify_compact(sd_jwt, Default::default()).await.unwrap();
+        assert_eq!(verifier.verified_claims["exp"], json!(9999999999u64));
+    }
+
+    #[pollster::test]
+    async fn reject_missing_required_claim() {
+        // RFC 9901 §9.7: the Verifier ensures the claims it needs are present.
+        let sd_jwt = sd_jwt_with_disclosed_claims(&[("sub", json!("user-1"))], &[0]);
+        let options = SDJWTVerifierOptions::default().with_required_claims(&["exp"]);
+        assert_invalid_input(verify_compact(sd_jwt, options).await, "`exp`");
+    }
+
+    #[pollster::test]
+    async fn reject_withheld_required_claim() {
+        // The Holder leaves out the Disclosure of a required claim.
+        let disclosed = [("exp", json!(9999999999u64)), ("sub", json!("user-1"))];
+        let sd_jwt = sd_jwt_with_disclosed_claims(&disclosed, &[1]);
+        let options = SDJWTVerifierOptions::default().with_required_claims(&["exp"]);
+        assert_invalid_input(verify_compact(sd_jwt, options).await, "`exp`");
+    }
+
+    #[pollster::test]
+    async fn accept_disclosed_required_claim() {
+        let disclosed = [("exp", json!(9999999999u64)), ("sub", json!("user-1"))];
+        let sd_jwt = sd_jwt_with_disclosed_claims(&disclosed, &[0, 1]);
+        let options = SDJWTVerifierOptions::default().with_required_claims(&["exp", "iss"]);
+        assert!(verify_compact(sd_jwt, options).await.is_ok());
     }
 
     #[pollster::test]

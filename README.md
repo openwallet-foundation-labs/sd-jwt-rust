@@ -177,6 +177,18 @@ let verifier = SDJWTVerifier::new_with_options(
 ).await?;
 ```
 
+### Validity and required claims
+
+The Verifier checks `exp` and `nbf` on the payload after the Disclosures are
+applied (RFC 9901 §7.1 step 6), so a selectively disclosed `exp` is checked
+too. Which other claims a presentation must carry depends on the application
+(§9.7); name them with `SDJWTVerifierOptions::with_required_claims`, and a
+presentation that lacks one, or withholds its Disclosure, is rejected:
+
+```rust
+let options = SDJWTVerifierOptions::default().with_required_claims(&["exp", "vct"]);
+```
+
 ### Claims that are always disclosed
 
 RFC 9901 §9.7 requires that content critical to an SD-JWT's validity is not
