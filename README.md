@@ -168,6 +168,21 @@ let verifier = SDJWTVerifier::new_with_options(
 )?;
 ```
 
+### Claims that are always disclosed
+
+RFC 9901 §9.7 requires that content critical to an SD-JWT's validity is not
+selectively disclosable. The root claims `iss`, `aud`, `exp`, `nbf` and `cnf`
+stay in plaintext: `TopLevel` and `AllLevels` leave them out, and a `Custom`
+path into one of them (such as `$.exp`, `$.aud[0]` or `$.cnf.jwk`) is an
+`Error::InvalidInput`. `iat` is treated the same way by default; call
+`SDJWTIssuer::with_selectively_disclosable_iat` to let the strategy make it
+selectively disclosable.
+
+`aud` is kept whole: making individual entries of an `aud` array selectively
+disclosable, which §9.7 permits, is not supported. If the claims carry a `cnf`
+with a `jwk` and `holder_key` is passed too, the two must be the same key;
+only the key parameters are compared, not members such as `kid` or `alg`.
+
 ## Repository structure
 
 ### SD-JWT Rust crate
