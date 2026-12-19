@@ -22,7 +22,7 @@ pub use {
     holder::SDJWTHolder,
     issuer::ClaimsForSelectiveDisclosureStrategy,
     issuer::SDJWTIssuer,
-    verifier::SDJWTVerifier,
+    verifier::{KbJwtIatWindow, SDJWTVerifier, SDJWTVerifierOptions},
 };
 
 pub mod crypto_provider;

@@ -23,11 +23,20 @@ use crate::{
     DIGEST_ALG_KEY, JWK_KEY, SD_DIGESTS_KEY, SD_LIST_PREFIX,
 };
 
+/// Root claims that are never made selectively disclosable. RFC 9901 §9.7
+/// forbids an Issuer from making content that is critical to the SD-JWT's
+/// authenticity or validity selectively disclosable, and says `iss`, `aud`,
+/// `exp`, `nbf` and `cnf` SHOULD be considered security critical; which
+/// other claims are depends on the application. `iat` is kept in plaintext
+/// too unless [SDJWTIssuer::with_selectively_disclosable_iat] is used.
+const ALWAYS_REVEALED_ROOT_KEYS: [&str; 6] = ["iss", "iat", "exp", "nbf", "aud", "cnf"];
+
 pub struct SDJWTIssuer {
     // parameters
     add_decoy_claims: bool,
     typ: Option<String>,
     digest_algorithm: SDJWTDigestAlgorithm,
+    selectively_disclosable_iat: bool,
 
     // input data
     signer: Box<dyn SDJWTSigner>,
@@ -128,6 +137,7 @@ impl SDJWTIssuer {
             add_decoy_claims: false,
             typ: None,
             digest_algorithm: SDJWTDigestAlgorithm::default(),
+            selectively_disclosable_iat: false,
             signer,
             holder_key: None,
             inner: Default::default(),
@@ -148,6 +158,16 @@ impl SDJWTIssuer {
 
     pub fn with_digest_algorithm(mut self, digest_algorithm: SDJWTDigestAlgorithm) -> Self {
         self.digest_algorithm = digest_algorithm;
+        self
+    }
+
+    /// Lets `iat` be selectively disclosable when the strategy passed to
+    /// [Self::issue_sd_jwt] selects it. By default `iat` is always in
+    /// plaintext, like the claims RFC 9901 §9.7 says should be considered
+    /// security critical (`iss`, `aud`, `exp`, `nbf`, `cnf`), which this
+    /// Issuer never makes selectively disclosable.
+    pub fn with_selectively_disclosable_iat(mut self) -> Self {
+        self.selectively_disclosable_iat = true;
         self
     }
 
@@ -183,6 +203,7 @@ impl SDJWTIssuer {
         };
 
         sd_strategy.finalize_input()?;
+        self.reject_paths_into_revealed_claims(&sd_strategy)?;
 
         SDJWTCommon::check_for_sd_claim(&user_claims)?;
 
@@ -241,6 +262,32 @@ impl SDJWTIssuer {
         serde_json::to_string(&general_json).map_err(|e| Error::DeserializationError(e.to_string()))
     }
 
+    /// Root claims this Issuer keeps in plaintext.
+    fn always_revealed_root_keys(&self) -> impl Iterator<Item = &'static str> + '_ {
+        ALWAYS_REVEALED_ROOT_KEYS
+            .into_iter()
+            .filter(|key| !(self.selectively_disclosable_iat && *key == "iat"))
+    }
+
+    /// A `Custom` path into a claim kept in plaintext is an error, not silently ignored.
+    fn reject_paths_into_revealed_claims(
+        &self,
+        sd_strategy: &ClaimsForSelectiveDisclosureStrategy,
+    ) -> Result<()> {
+        let ClaimsForSelectiveDisclosureStrategy::Custom(paths) = sd_strategy else {
+            return Ok(());
+        };
+        for path in paths {
+            let root = path.split(['.', '[']).next().unwrap_or_default();
+            if self.always_revealed_root_keys().any(|key| key == root) {
+                return Err(Error::InvalidInput(format!(
+                    "`{root}` cannot be selectively disclosable"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn assemble_sd_jwt_payload(
         &mut self,
         mut user_claims: Value,
@@ -249,9 +296,8 @@ impl SDJWTIssuer {
         let claims_obj_ref = user_claims
             .as_object_mut()
             .ok_or(Error::ConversionError("json object".to_string()))?;
-        let always_revealed_root_keys = vec!["iss", "iat", "exp"];
-        let mut always_revealed_claims: Map<String, Value> = always_revealed_root_keys
-            .into_iter()
+        let mut always_revealed_claims: Map<String, Value> = self
+            .always_revealed_root_keys()
             .filter_map(|key| claims_obj_ref.shift_remove_entry(key))
             .collect();
 
@@ -268,9 +314,28 @@ impl SDJWTIssuer {
         self.sd_jwt_payload.append(&mut always_revealed_claims);
 
         if let Some(holder_key) = &self.holder_key {
-            self.sd_jwt_payload
-                .entry(CNF_KEY)
-                .or_insert_with(|| json!({JWK_KEY: holder_key}));
+            match self.sd_jwt_payload.get(CNF_KEY) {
+                None => {
+                    self.sd_jwt_payload
+                        .insert(CNF_KEY.to_owned(), json!({JWK_KEY: holder_key}));
+                }
+                // A `cnf` claim is always in plaintext, so its `jwk` and
+                // `holder_key` would both name the key the SD-JWT is bound
+                // to. A `cnf` using another confirmation method (RFC 9901
+                // §4.1.2, RFC 7800 §3) is kept as the caller wrote it.
+                Some(cnf) => {
+                    if let Some(cnf_jwk) = cnf.get(JWK_KEY) {
+                        let same_key = serde_json::from_value::<Jwk>(cnf_jwk.clone())
+                            .is_ok_and(|cnf_jwk| cnf_jwk.algorithm == holder_key.algorithm);
+                        if !same_key {
+                            return Err(Error::InvalidInput(
+                                "The `jwk` of the `cnf` claim does not match `holder_key`"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
         }
 
         Ok(())
@@ -449,6 +514,7 @@ mod tests {
     use crate::issuer::ClaimsForSelectiveDisclosureStrategy;
     use crate::utils::{base64url_decode, base64url_encode, jwt_payload_decode};
     use crate::{SDJWTDigestAlgorithm, SDJWTIssuer, SDJWTSerializationFormat};
+    use rstest::rstest;
 
     const PRIVATE_ISSUER_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgUr2bNKuBPOrAaxsR\nnbSH6hIhmNTxSGXshDSUD1a1y7ihRANCAARvbx3gzBkyPDz7TQIbjF+ef1IsxUwz\nX1KWpmlVv+421F7+c1sLqGk4HUuoVeN8iOoAcE547pJhUEJyf5Asc6pP\n-----END PRIVATE KEY-----\n";
 
@@ -486,6 +552,221 @@ mod tests {
                 "got: {err}"
             ),
         }
+    }
+
+    fn builtin_issuer() -> SDJWTIssuer {
+        let issuer_key = EncodingKey::from_ec_pem(PRIVATE_ISSUER_PEM.as_bytes()).unwrap();
+        let signer = crate::SDJWTSignerBuiltin::new(crate::SDJWTKeyWithAlg::new(
+            issuer_key,
+            crate::DEFAULT_SIGNING_ALG,
+        ))
+        .unwrap();
+        SDJWTIssuer::new(Box::new(signer))
+    }
+
+    fn claims_with_validity_claims() -> serde_json::Value {
+        json!({
+            "iss": "https://example.com/issuer",
+            "iat": 1683000000,
+            "exp": 1883000000,
+            "nbf": 1683000000,
+            "aud": "https://verifier.example.com",
+            "cnf": {"jwk": {"kty": "OKP", "crv": "Ed25519", "x": "abc"}},
+            "sub": "user-1"
+        })
+    }
+
+    /// The payload of the Issuer-signed JWT issued for `claims`.
+    fn issued_payload(
+        mut issuer: SDJWTIssuer,
+        claims: serde_json::Value,
+        strategy: ClaimsForSelectiveDisclosureStrategy,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let sd_jwt = issuer
+            .issue_sd_jwt(
+                claims,
+                strategy,
+                None,
+                false,
+                SDJWTSerializationFormat::Compact,
+            )
+            .unwrap();
+        let issuer_jwt = sd_jwt.split('~').next().unwrap();
+        jwt_payload_decode(issuer_jwt.split('.').nth(1).unwrap()).unwrap()
+    }
+
+    fn assert_critical_claims_in_plaintext(payload: &serde_json::Map<String, serde_json::Value>) {
+        let claims = claims_with_validity_claims();
+        for key in ["iss", "exp", "nbf", "aud", "cnf"] {
+            assert_eq!(payload.get(key), Some(&claims[key]), "claim `{key}`");
+        }
+    }
+
+    #[test]
+    fn security_critical_claims_stay_in_plaintext() {
+        let payload = issued_payload(
+            builtin_issuer(),
+            claims_with_validity_claims(),
+            ClaimsForSelectiveDisclosureStrategy::AllLevels,
+        );
+        assert_critical_claims_in_plaintext(&payload);
+        assert_eq!(payload.get("iat"), Some(&json!(1683000000)));
+        assert!(!payload.contains_key("sub"));
+        assert_eq!(payload["_sd"].as_array().unwrap().len(), 1);
+    }
+
+    fn issue_custom(issuer: SDJWTIssuer, paths: Vec<&str>) -> crate::error::Result<String> {
+        let mut issuer = issuer;
+        issuer.issue_sd_jwt(
+            claims_with_validity_claims(),
+            ClaimsForSelectiveDisclosureStrategy::Custom(paths),
+            None,
+            false,
+            SDJWTSerializationFormat::Compact,
+        )
+    }
+
+    #[rstest]
+    #[case("$.iss", "iss")]
+    #[case("$.exp", "exp")]
+    #[case("$.nbf", "nbf")]
+    #[case("$.aud", "aud")]
+    #[case("$.aud[0]", "aud")]
+    #[case("$.cnf", "cnf")]
+    #[case("$.cnf.jwk", "cnf")]
+    #[case("$.iat", "iat")]
+    fn custom_path_into_a_critical_claim_is_rejected(#[case] path: &str, #[case] claim: &str) {
+        match issue_custom(builtin_issuer(), vec!["$.sub", path]) {
+            Err(crate::error::Error::InvalidInput(message)) => {
+                assert!(message.contains(&format!("`{claim}`")), "got: {message}")
+            }
+            Err(other) => panic!("expected InvalidInput, got: {other}"),
+            Ok(_) => panic!("issued an SD-JWT although `{path}` names a claim kept in plaintext"),
+        }
+    }
+
+    #[test]
+    fn custom_path_to_iat_is_allowed_when_opted_in() {
+        let sd_jwt = issue_custom(
+            builtin_issuer().with_selectively_disclosable_iat(),
+            vec!["$.iat"],
+        )
+        .unwrap();
+        let issuer_jwt = sd_jwt.split('~').next().unwrap();
+        let payload = jwt_payload_decode(issuer_jwt.split('.').nth(1).unwrap()).unwrap();
+        assert!(!payload.contains_key("iat"));
+    }
+
+    #[test]
+    fn custom_path_to_a_claim_with_a_similar_name_is_allowed() {
+        let mut issuer = builtin_issuer();
+        let sd_jwt = issuer
+            .issue_sd_jwt(
+                json!({"iss": "https://example.com/issuer", "audience": "x", "issuer": "y"}),
+                ClaimsForSelectiveDisclosureStrategy::Custom(vec!["$.audience", "$.issuer"]),
+                None,
+                false,
+                SDJWTSerializationFormat::Compact,
+            )
+            .unwrap();
+        let issuer_jwt = sd_jwt.split('~').next().unwrap();
+        let payload = jwt_payload_decode(issuer_jwt.split('.').nth(1).unwrap()).unwrap();
+        assert_eq!(payload["_sd"].as_array().unwrap().len(), 2);
+        assert_eq!(payload["iss"], "https://example.com/issuer");
+    }
+
+    const HOLDER_JWK: &str =
+        r#"{"kty": "OKP", "crv": "Ed25519", "x": "24QLWXJ18wtbg3k_MDGhGM17Xh39UftuxbwJZzRLzkA"}"#;
+
+    fn issue_with_holder_key(claims: serde_json::Value) -> crate::error::Result<String> {
+        builtin_issuer().issue_sd_jwt(
+            claims,
+            ClaimsForSelectiveDisclosureStrategy::AllLevels,
+            Some(serde_json::from_str(HOLDER_JWK).unwrap()),
+            false,
+            SDJWTSerializationFormat::Compact,
+        )
+    }
+
+    #[test]
+    fn conflicting_cnf_claim_and_holder_key_are_rejected() {
+        // The `cnf` claim names another key than `holder_key`: binding the
+        // SD-JWT to either one silently would be wrong.
+        match issue_with_holder_key(claims_with_validity_claims()) {
+            Err(crate::error::Error::InvalidInput(message)) => {
+                assert!(message.contains("`cnf`"), "got: {message}")
+            }
+            Err(other) => panic!("expected InvalidInput, got: {other}"),
+            Ok(_) => panic!("issued an SD-JWT with a `cnf` claim that is not `holder_key`"),
+        }
+    }
+
+    fn issued_cnf(claims: serde_json::Value) -> serde_json::Value {
+        let sd_jwt = issue_with_holder_key(claims).unwrap();
+        let issuer_jwt = sd_jwt.split('~').next().unwrap();
+        jwt_payload_decode(issuer_jwt.split('.').nth(1).unwrap()).unwrap()["cnf"].clone()
+    }
+
+    #[test]
+    fn cnf_claim_with_another_confirmation_method_is_kept() {
+        // RFC 7800 §3.4: `cnf` may identify the key by `kid` instead of `jwk`.
+        let mut claims = claims_with_validity_claims();
+        claims["cnf"] = json!({"kid": "dfd1aa97-6d8d-4575-a0fe-34b96de2bfad"});
+        assert_eq!(issued_cnf(claims.clone()), claims["cnf"]);
+    }
+
+    #[test]
+    fn cnf_claim_with_holder_key_and_other_members_is_kept() {
+        let holder_jwk: serde_json::Value = serde_json::from_str(HOLDER_JWK).unwrap();
+        let mut claims = claims_with_validity_claims();
+        claims["cnf"] = json!({"jwk": holder_jwk, "x-extra": 1});
+        assert_eq!(issued_cnf(claims.clone()), claims["cnf"]);
+    }
+
+    #[test]
+    fn matching_cnf_key_with_other_jwk_members_is_accepted() {
+        // The same key, with `kid`, `alg` and `use` that `holder_key` does not carry.
+        let mut cnf_jwk: serde_json::Value = serde_json::from_str(HOLDER_JWK).unwrap();
+        cnf_jwk["kid"] = json!("holder-key-1");
+        cnf_jwk["alg"] = json!("EdDSA");
+        cnf_jwk["use"] = json!("sig");
+        let mut claims = claims_with_validity_claims();
+        claims["cnf"] = json!({"jwk": cnf_jwk});
+        assert_eq!(issued_cnf(claims.clone()), claims["cnf"]);
+    }
+
+    #[test]
+    fn matching_cnf_claim_and_holder_key_are_accepted() {
+        let holder_jwk: serde_json::Value = serde_json::from_str(HOLDER_JWK).unwrap();
+        let mut claims = claims_with_validity_claims();
+        claims["cnf"] = json!({"jwk": holder_jwk});
+        let sd_jwt = issue_with_holder_key(claims.clone()).unwrap();
+        let issuer_jwt = sd_jwt.split('~').next().unwrap();
+        let payload = jwt_payload_decode(issuer_jwt.split('.').nth(1).unwrap()).unwrap();
+        assert_eq!(payload["cnf"], claims["cnf"]);
+    }
+
+    #[test]
+    fn iat_is_disclosable_when_opted_in() {
+        let payload = issued_payload(
+            builtin_issuer().with_selectively_disclosable_iat(),
+            claims_with_validity_claims(),
+            ClaimsForSelectiveDisclosureStrategy::AllLevels,
+        );
+        assert_critical_claims_in_plaintext(&payload);
+        assert!(!payload.contains_key("iat"));
+        assert_eq!(payload["_sd"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn iat_opt_in_respects_strategy() {
+        let payload = issued_payload(
+            builtin_issuer().with_selectively_disclosable_iat(),
+            claims_with_validity_claims(),
+            ClaimsForSelectiveDisclosureStrategy::Custom(vec!["$.sub"]),
+        );
+        assert_eq!(payload.get("iat"), Some(&json!(1683000000)));
+        assert_eq!(payload["_sd"].as_array().unwrap().len(), 1);
     }
 
     #[test]
