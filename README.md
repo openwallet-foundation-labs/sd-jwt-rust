@@ -109,8 +109,10 @@ fn co_sign() {
 ```
 
 `SDJWTVerifier::new` and `SDJWTHolder::new` require every signature present
-to verify. `new_with_policy(.., SDJWTSignaturePolicy::Any)` accepts the
-SD-JWT when at least one does, for a party that trusts only some of the
+to verify. `SDJWTHolder::new_with_policy(.., SDJWTSignaturePolicy::Any)`, and
+`SDJWTVerifier::new_with_options` with
+`SDJWTVerifierOptions::default().with_signature_policy(SDJWTSignaturePolicy::Any)`,
+accept the SD-JWT when at least one does, for a party that trusts only some of the
 Issuers; it stops at the first signature that verifies. A signature whose
 `alg` is outside the verifier's allowlist counts as a failed signature, so
 `Any` skips a co-signer using an unsupported algorithm. When several

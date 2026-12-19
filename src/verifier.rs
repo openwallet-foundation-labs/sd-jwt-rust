@@ -131,7 +131,7 @@ impl SDJWTVerifier {
     ///
     /// Every Issuer signature present must verify, so for a multi-signature
     /// (General JSON) SD-JWT the signature verifier must know every signer's key;
-    /// use [SDJWTVerifier::new_with_policy] to accept fewer.
+    /// use [SDJWTVerifier::new_with_options] to accept fewer.
     pub fn new(
         signature_verifier: Box<dyn SDJWTSignatureVerifier>,
         sd_jwt_presentation: String,
@@ -139,38 +139,13 @@ impl SDJWTVerifier {
         expected_nonce: Option<String>,
         serialization_format: SDJWTSerializationFormat,
     ) -> Result<Self> {
-        Self::new_with_policy(
-            signature_verifier,
-            sd_jwt_presentation,
-            expected_aud,
-            expected_nonce,
-            serialization_format,
-            SDJWTSignaturePolicy::All,
-        )
-    }
-
-    /// Like [SDJWTVerifier::new], with an explicit policy for which Issuer
-    /// signatures of a multi-signature (General JSON) SD-JWT must verify.
-    ///
-    /// # Arguments
-    /// * `signature_policy` - Which Issuer signatures must verify, see [SDJWTSignaturePolicy].
-    ///
-    /// The other arguments are those of [SDJWTVerifier::new].
-    pub fn new_with_policy(
-        signature_verifier: Box<dyn SDJWTSignatureVerifier>,
-        sd_jwt_presentation: String,
-        expected_aud: Option<String>,
-        expected_nonce: Option<String>,
-        serialization_format: SDJWTSerializationFormat,
-        signature_policy: SDJWTSignaturePolicy,
-    ) -> Result<Self> {
         Self::new_with_options(
             signature_verifier,
             sd_jwt_presentation,
             expected_aud,
             expected_nonce,
             serialization_format,
-            SDJWTVerifierOptions::default().with_signature_policy(signature_policy),
+            SDJWTVerifierOptions::default(),
         )
     }
 
