@@ -281,7 +281,7 @@ impl SDJWTIssuer {
             let root = path.split(['.', '[']).next().unwrap_or_default();
             if self.always_revealed_root_keys().any(|key| key == root) {
                 return Err(Error::InvalidInput(format!(
-                    "`{root}` cannot be selectively disclosable (RFC 9901 §9.7)"
+                    "`{root}` cannot be selectively disclosable"
                 )));
             }
         }
