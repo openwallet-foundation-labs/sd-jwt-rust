@@ -100,6 +100,19 @@ pub enum SDJWTSerializationFormat {
     Compact,
 }
 
+/// RFC 7515 §4.1.7, §4.1.8: a certificate thumbprint is the base64url
+/// encoding of a `len`-byte digest.
+fn thumbprint(name: &str, value: Option<String>, len: usize) -> Result<Option<String>> {
+    match value {
+        Some(value) if base64url_decode(&value).map_or(true, |digest| digest.len() != len) => {
+            Err(Error::InvalidInput(format!(
+                "`{name}` must be the base64url encoding of a {len}-byte thumbprint"
+            )))
+        }
+        value => Ok(value),
+    }
+}
+
 /// The JWS protected header, minted (`encode_jws`) and parsed
 /// (`parse_protected_header`) by the library — one type for both directions,
 /// used instead of `jsonwebtoken::Header` so `alg` can carry any JWS wire
@@ -167,8 +180,8 @@ impl ProtectedHeader {
             .transpose()?;
         header.jku = signer.jku;
         header.x5u = signer.x5u;
-        header.x5t = signer.x5t;
-        header.x5t_s256 = signer.x5t_s256;
+        header.x5t = thumbprint("x5t", signer.x5t, 20)?;
+        header.x5t_s256 = thumbprint("x5t#S256", signer.x5t_s256, 32)?;
         Ok(header)
     }
 

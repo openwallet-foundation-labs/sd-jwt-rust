@@ -1040,6 +1040,46 @@ mod tests {
         json!({"iss": "https://example.com/issuer", "exp": 1883000000, "sub": "user-1"})
     }
 
+    /// base64url of a 20-byte (SHA-1) and two 32-byte (SHA-256) thumbprints.
+    const X5T: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQ";
+    const X5T_S256: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA";
+    const KB_X5T_S256: &str = "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A";
+
+    #[rstest]
+    #[case::x5t_too_short(Some("dGh1bWI"), None, "x5t")]
+    #[case::x5t_padded(Some("AQIDBAUGBwgJCgsMDQ4PEBESExQ="), None, "x5t")]
+    #[case::x5t_not_url_safe(Some("AQIDBAUGBwgJCgsMDQ4PEBESEx+"), None, "x5t")]
+    #[case::x5t_s256_sha1_length(None, Some(X5T), "x5t#S256")]
+    #[pollster::test]
+    async fn reject_malformed_thumbprint_on_signing(
+        #[case] x5t: Option<&str>,
+        #[case] x5t_s256: Option<&str>,
+        #[case] param: &str,
+    ) {
+        // RFC 7515 §4.1.7, §4.1.8: base64url of the SHA-1 / SHA-256 digest.
+        let mut signer = crate::SDJWTSignerBuiltin::new(crate::SDJWTKeyWithAlg::new(
+            es256_signing_key(),
+            crate::DEFAULT_SIGNING_ALG,
+        ))
+        .unwrap();
+        if let Some(x5t) = x5t {
+            signer = signer.with_x5t(x5t);
+        }
+        if let Some(x5t_s256) = x5t_s256 {
+            signer = signer.with_x5t_s256(x5t_s256);
+        }
+        let result = SDJWTIssuer::new(Box::new(signer))
+            .issue_sd_jwt(
+                header_param_claims(),
+                ClaimsForSelectiveDisclosureStrategy::AllLevels,
+                None,
+                false,
+                SDJWTSerializationFormat::Compact,
+            )
+            .await;
+        assert_invalid_input(result, &format!("`{param}`"));
+    }
+
     fn issuer_signer_with_header_params() -> Box<dyn crate::SDJWTSigner> {
         Box::new(
             crate::SDJWTSignerBuiltin::new(crate::SDJWTKeyWithAlg::new(
@@ -1049,8 +1089,8 @@ mod tests {
             .unwrap()
             .with_jku("https://example.com/jwks")
             .with_x5u("https://example.com/cert.pem")
-            .with_x5t("dGh1bWI")
-            .with_x5t_s256("dGh1bWIyNTY"),
+            .with_x5t(X5T)
+            .with_x5t_s256(X5T_S256),
         )
     }
 
@@ -1081,8 +1121,8 @@ mod tests {
             protected_header(&issue_compact(issuer_signer_with_header_params(), None).await);
         assert_eq!(header["jku"], "https://example.com/jwks");
         assert_eq!(header["x5u"], "https://example.com/cert.pem");
-        assert_eq!(header["x5t"], "dGh1bWI");
-        assert_eq!(header["x5t#S256"], "dGh1bWIyNTY");
+        assert_eq!(header["x5t"], X5T);
+        assert_eq!(header["x5t#S256"], X5T_S256);
     }
 
     #[pollster::test]
@@ -1113,8 +1153,8 @@ mod tests {
         assert_eq!(request.role, crate::SDJWTSignatureRole::IssuerJwt);
         assert_eq!(request.jku.as_deref(), Some("https://example.com/jwks"));
         assert_eq!(request.x5u.as_deref(), Some("https://example.com/cert.pem"));
-        assert_eq!(request.x5t.as_deref(), Some("dGh1bWI"));
-        assert_eq!(request.x5t_s256.as_deref(), Some("dGh1bWIyNTY"));
+        assert_eq!(request.x5t.as_deref(), Some(X5T));
+        assert_eq!(request.x5t_s256.as_deref(), Some(X5T_S256));
     }
 
     #[pollster::test]
@@ -1125,7 +1165,7 @@ mod tests {
             "EdDSA",
         ))
         .unwrap()
-        .with_x5t_s256("a2I");
+        .with_x5t_s256(KB_X5T_S256);
         let nonce = Some(String::from("testNonce"));
         let aud = Some(String::from("testAud"));
         let presentation = SDJWTHolder::new(
@@ -1160,7 +1200,7 @@ mod tests {
             .iter()
             .find(|request| request.role == crate::SDJWTSignatureRole::KeyBindingJwt)
             .expect("no Key Binding JWT request");
-        assert_eq!(kb_request.x5t_s256.as_deref(), Some("a2I"));
+        assert_eq!(kb_request.x5t_s256.as_deref(), Some(KB_X5T_S256));
         assert_eq!(kb_request.jku, None);
     }
 
