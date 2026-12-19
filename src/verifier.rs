@@ -30,16 +30,6 @@ use crate::{
 #[cfg(feature = "delegate")]
 use jsonwebtoken::jwk::Jwk;
 
-/// RFC 7519 `aud` matching: the token's `aud` may be a single string or an
-/// array of strings, and matches when `expected` is that string or a member.
-fn aud_matches(aud: Option<&Value>, expected: &str) -> bool {
-    match aud {
-        Some(Value::String(s)) => s == expected,
-        Some(Value::Array(items)) => items.iter().any(|item| item.as_str() == Some(expected)),
-        _ => false,
-    }
-}
-
 /// How far a Key Binding JWT's `iat` may be from the Verifier's clock.
 /// RFC 9901 §7.3 step 5e requires the creation time to be within an
 /// acceptable window and does not define one. Both bounds are inclusive and
@@ -658,7 +648,8 @@ impl SDJWTVerifier {
         if claims.get("nonce") != Some(&Value::String(expected_nonce)) {
             return Err(Error::InvalidInput("Invalid nonce".to_string()));
         }
-        if !aud_matches(claims.get("aud"), &expected_aud) {
+        // RFC 9901 §4.3: the KB-JWT `aud` is a single string.
+        if claims.get("aud") != Some(&Value::String(expected_aud)) {
             return Err(Error::InvalidInput(
                 "Invalid audience in KB-JWT".to_string(),
             ));
@@ -1095,26 +1086,6 @@ mod tests {
         "kty": "OKP",
         "x": "24QLWXJ18wtbg3k_MDGhGM17Xh39UftuxbwJZzRLzkA"
     }"#;
-
-    #[test]
-    fn aud_matches_accepts_string_and_array_forms() {
-        use super::aud_matches;
-        assert!(aud_matches(
-            Some(&json!("https://verifier.example")),
-            "https://verifier.example"
-        ));
-        // RFC 7519 array form containing the expected audience.
-        assert!(aud_matches(
-            Some(&json!(["https://other", "https://verifier.example"])),
-            "https://verifier.example"
-        ));
-        assert!(!aud_matches(
-            Some(&json!("https://other")),
-            "https://verifier.example"
-        ));
-        assert!(!aud_matches(Some(&json!([])), "https://verifier.example"));
-        assert!(!aud_matches(None, "https://verifier.example"));
-    }
 
     fn es256_signing_key() -> EncodingKey {
         EncodingKey::from_ec_pem(PRIVATE_ISSUER_PEM.as_bytes()).unwrap()
@@ -2151,6 +2122,14 @@ mod tests {
     /// A valid FlattenedJson presentation whose Key Binding JWT was re-signed
     /// by the Holder with `iat` replaced, plus the `aud` and `nonce` it binds.
     async fn presentation_with_kb_iat(iat: Value) -> (String, Option<String>, Option<String>) {
+        presentation_with_kb_claim("iat", iat).await
+    }
+
+    /// Like [presentation_with_kb_iat], replacing the KB-JWT claim `name`.
+    async fn presentation_with_kb_claim(
+        name: &str,
+        value: Value,
+    ) -> (String, Option<String>, Option<String>) {
         let user_claims = json!({
             "address": {
                 "street_address": "Schulstr. 12",
@@ -2200,7 +2179,7 @@ mod tests {
         let kb_parts: Vec<&str> = original_kb_jwt.split('.').collect();
         let payload_bytes = base64url_decode(kb_parts[1]).unwrap();
         let mut kb_payload: Map<String, Value> = serde_json::from_slice(&payload_bytes).unwrap();
-        kb_payload.insert("iat".to_string(), iat);
+        kb_payload.insert(name.to_string(), value);
 
         let resign_key = holder_ed25519_signing_key();
         let mut header = Header::new(Algorithm::EdDSA);
@@ -2329,6 +2308,22 @@ mod tests {
         )
         .await;
         assert!(result.is_err());
+    }
+
+    #[pollster::test]
+    async fn reject_kb_jwt_with_aud_array() {
+        // RFC 9901 §4.3: the KB-JWT `aud` MUST be a single string.
+        let (presentation, aud, nonce) =
+            presentation_with_kb_claim("aud", json!(["testAud"])).await;
+        let result = SDJWTVerifier::new(
+            verifier_signature_verifier(),
+            presentation,
+            aud,
+            nonce,
+            SDJWTSerializationFormat::FlattenedJson,
+        )
+        .await;
+        assert_invalid_input(result, "audience");
     }
 
     #[test]
