@@ -9,7 +9,6 @@ mod disclosure;
 pub(crate) mod transaction_data;
 use crate::error::{Error, Result};
 use crate::utils::jwt_payload_decode;
-use crate::verifier::DisclosureResolver;
 use crate::{
     SDJWTCommon, SDJWTDigestAlgorithm, CNF_KEY, COMBINED_SERIALIZATION_FORMAT_SEPARATOR,
     DELEGATE_PAYLOAD_KEY, DIGEST_ALG_KEY, ISSUER_JWT_HASH_KEY, JWT_SEPARATOR, KB_DIGEST_KEY,
@@ -495,9 +494,7 @@ pub(crate) fn ensure_referenced(
     algorithm: SDJWTDigestAlgorithm,
 ) -> Result<()> {
     let indexed = index_disclosures(disclosures, algorithm)?;
-    let mut referenced = Vec::new();
-    DisclosureResolver::new(&indexed, &mut referenced).resolve(&Value::Object(payload.clone()))?;
-    check_used(&indexed, &referenced.into_iter().collect())
+    crate::processing::process_payload(payload, &indexed).map(|_| ())
 }
 
 fn check_used(indexed: &HashMap<String, Value>, used: &HashSet<String>) -> Result<()> {
@@ -516,16 +513,15 @@ fn resolve_payload(
     seen: &mut HashSet<String>,
     used: &mut HashSet<String>,
 ) -> Result<Map<String, Value>> {
-    if !value.is_object()
-        || value.get(DIGEST_ALG_KEY).is_some()
-        || value.get(SD_LIST_PREFIX).is_some()
-    {
-        return Err(Error::InvalidDelegatePayload(
-            "Invalid Delegate Payload object".into(),
-        ));
-    }
-    let mut nested = Vec::new();
-    let resolved = DisclosureResolver::new(indexed, &mut nested).resolve_delegate(value)?;
+    let payload = value
+        .as_object()
+        .filter(|object| {
+            !object.contains_key(DIGEST_ALG_KEY) && !object.contains_key(SD_LIST_PREFIX)
+        })
+        .ok_or_else(|| {
+            Error::InvalidDelegatePayload("Invalid Delegate Payload object".to_string())
+        })?;
+    let (resolved, nested) = crate::processing::process_delegate_payload(payload, indexed)?;
     let digest_len = match algorithm {
         SDJWTDigestAlgorithm::Sha256 => 32,
         SDJWTDigestAlgorithm::Sha384 => 48,

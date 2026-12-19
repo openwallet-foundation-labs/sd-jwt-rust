@@ -208,6 +208,16 @@ impl SDJWTHolder {
 
         self.sd_jwt_engine.create_hash_mappings()?;
 
+        // RFC 9901 §7.2: the Holder processes the SD-JWT as defined in §7.1.
+        let (processed, _) = crate::processing::process_payload(
+            &self.sd_jwt_payload,
+            &self.sd_jwt_engine.hash_to_decoded_disclosure,
+        )?;
+        let processed = processed.as_object().ok_or_else(|| {
+            Error::InvalidState("processed payload is not a JSON object".to_string())
+        })?;
+        SDJWTCommon::check_validity_period(processed)?;
+
         Ok(())
     }
 
@@ -1066,6 +1076,135 @@ mod tests {
                 serde_json::from_slice(&crate::utils::base64url_decode(part).unwrap()).unwrap()
             })
             .collect()
+    }
+
+    /// A Disclosure for `content` and its sha-256 digest.
+    fn disclosure_and_digest(content: Value) -> (String, String) {
+        let disclosure = crate::utils::base64url_encode(content.to_string().as_bytes());
+        let digest = crate::utils::base64_hash(disclosure.as_bytes());
+        (disclosure, digest)
+    }
+
+    /// A compact SD-JWT signed by the test Issuer key with `payload`, followed
+    /// by `disclosures`.
+    fn signed_sd_jwt(payload: Value, disclosures: &[String]) -> String {
+        let issuer_jwt = jsonwebtoken::encode(
+            &Header::new(Algorithm::ES256),
+            &payload,
+            &es256_signing_key(),
+        )
+        .unwrap();
+        let mut sd_jwt = issuer_jwt;
+        for disclosure in disclosures {
+            sd_jwt.push('~');
+            sd_jwt.push_str(disclosure);
+        }
+        sd_jwt.push('~');
+        sd_jwt
+    }
+
+    /// The error `SDJWTHolder::new` returns for `sd_jwt`.
+    async fn holder_error(sd_jwt: String) -> crate::error::Error {
+        match SDJWTHolder::new(
+            Box::new(issuer_verifier()),
+            None,
+            sd_jwt,
+            SDJWTSerializationFormat::Compact,
+        )
+        .await
+        {
+            Ok(_) => panic!("Holder accepted an SD-JWT a Verifier must reject"),
+            Err(err) => err,
+        }
+    }
+
+    #[pollster::test]
+    async fn holder_rejects_object_disclosure_with_two_elements() {
+        // RFC 9901 §7.2 has the Holder process the SD-JWT as in §7.1.
+        let (disclosure, digest) = disclosure_and_digest(json!(["c2FsdA", "name"]));
+        let payload =
+            json!({"iss": "https://example.com/issuer", "_sd": [digest], "_sd_alg": "sha-256"});
+        let err = holder_error(signed_sd_jwt(payload, &[disclosure])).await;
+        assert!(
+            matches!(err, crate::error::Error::InvalidDisclosure(_)),
+            "got: {err}"
+        );
+    }
+
+    #[pollster::test]
+    async fn holder_rejects_unreferenced_disclosure() {
+        let (referenced, digest) = disclosure_and_digest(json!(["c2FsdA", "name", "Alice"]));
+        let (unreferenced, _) = disclosure_and_digest(json!(["c2FsdA", "age", 42]));
+        let payload =
+            json!({"iss": "https://example.com/issuer", "_sd": [digest], "_sd_alg": "sha-256"});
+        let err = holder_error(signed_sd_jwt(payload, &[referenced, unreferenced])).await;
+        assert!(
+            matches!(err, crate::error::Error::InvalidDisclosure(_)),
+            "got: {err}"
+        );
+    }
+
+    #[pollster::test]
+    async fn holder_rejects_repeated_digest() {
+        let (disclosure, digest) = disclosure_and_digest(json!(["c2FsdA", "name", "Alice"]));
+        let payload = json!({
+            "iss": "https://example.com/issuer",
+            "_sd": [digest],
+            "alias": {"_sd": [digest]},
+            "_sd_alg": "sha-256"
+        });
+        let err = holder_error(signed_sd_jwt(payload, &[disclosure])).await;
+        assert!(
+            matches!(err, crate::error::Error::DuplicateDigestError(_)),
+            "got: {err}"
+        );
+    }
+
+    #[pollster::test]
+    async fn holder_rejects_array_digest_object_with_other_keys() {
+        let (disclosure, digest) = disclosure_and_digest(json!(["c2FsdA", "DE"]));
+        let payload = json!({
+            "iss": "https://example.com/issuer",
+            "nationalities": [{"...": digest, "extra": 1}],
+            "_sd_alg": "sha-256"
+        });
+        let err = holder_error(signed_sd_jwt(payload, &[disclosure])).await;
+        assert!(
+            matches!(err, crate::error::Error::InvalidDisclosure(_)),
+            "got: {err}"
+        );
+    }
+
+    #[pollster::test]
+    async fn holder_rejects_selectively_disclosed_expired_exp() {
+        let (disclosure, digest) = disclosure_and_digest(json!(["c2FsdA", "exp", 1683000300]));
+        let payload =
+            json!({"iss": "https://example.com/issuer", "_sd": [digest], "_sd_alg": "sha-256"});
+        let err = holder_error(signed_sd_jwt(payload, &[disclosure])).await;
+        assert!(err.to_string().contains("expired"), "got: {err}");
+    }
+
+    #[pollster::test]
+    async fn holder_accepts_well_formed_crafted_sd_jwt() {
+        let (disclosure, digest) = disclosure_and_digest(json!(["c2FsdA", "name", "Alice"]));
+        let payload =
+            json!({"iss": "https://example.com/issuer", "_sd": [digest], "_sd_alg": "sha-256"});
+        let presentation = SDJWTHolder::new(
+            Box::new(issuer_verifier()),
+            None,
+            signed_sd_jwt(payload, &[disclosure]),
+            SDJWTSerializationFormat::Compact,
+        )
+        .await
+        .unwrap()
+        .create_presentation(
+            json!({"name": true}).as_object().unwrap().clone(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(presented_disclosures(&presentation).len(), 1);
     }
 
     #[pollster::test]

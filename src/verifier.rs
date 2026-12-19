@@ -5,7 +5,6 @@
 use crate::error::Error;
 use crate::error::Result;
 use crate::{SDJWTSerializationFormat, SDJWTSignaturePolicy};
-use log::debug;
 use serde_json::{Map, Value};
 #[cfg(feature = "delegate")]
 use std::collections::HashSet;
@@ -24,8 +23,8 @@ use crate::{
     KB_SD_JWT_KB_TYP_HEADER, KB_SD_JWT_TYP_HEADER,
 };
 use crate::{
-    SDJWTCommon, CNF_KEY, COMBINED_SERIALIZATION_FORMAT_SEPARATOR, DIGEST_ALG_KEY, JWK_KEY,
-    KB_DIGEST_KEY, KB_JWT_TYP_HEADER, SD_DIGESTS_KEY, SD_LIST_PREFIX,
+    SDJWTCommon, CNF_KEY, COMBINED_SERIALIZATION_FORMAT_SEPARATOR, JWK_KEY, KB_DIGEST_KEY,
+    KB_JWT_TYP_HEADER,
 };
 #[cfg(feature = "delegate")]
 use jsonwebtoken::jwk::Jwk;
@@ -144,7 +143,6 @@ pub struct SDJWTVerifier {
 
     sd_jwt_payload: Map<String, Value>,
     holder_public_key_payload: Option<Map<String, Value>>,
-    duplicate_hash_check: Vec<String>,
     /// The Issuer's disclosed claims; for a chain, `cnf` here is the original Holder's key, not the presenter's, and what each Delegate Holder was delegated is in `delegation`.
     pub verified_claims: Value,
     /// The verified chain when the input was a Delegate SD-JWT, `None` otherwise.
@@ -372,7 +370,6 @@ impl SDJWTVerifier {
         let mut verifier = SDJWTVerifier {
             sd_jwt_payload: serde_json::Map::new(),
             holder_public_key_payload: None,
-            duplicate_hash_check: Vec::new(),
             signature_verifier,
             sd_jwt_engine: SDJWTCommon {
                 serialization_format,
@@ -386,8 +383,11 @@ impl SDJWTVerifier {
         Ok(verifier)
     }
 
-    /// Verifies the Issuer-signed JWT and unpacks it with the parsed Disclosures.
-    async fn verify_issuer_component(&mut self, options: &SDJWTVerifierOptions) -> Result<()> {
+    /// Verifies the Issuer-signed JWT, unpacks it with the parsed Disclosures and returns its digests.
+    async fn verify_issuer_component(
+        &mut self,
+        options: &SDJWTVerifierOptions,
+    ) -> Result<Vec<String>> {
         self.sd_jwt_payload = self
             .sd_jwt_engine
             .process_issuer_jwt(self.signature_verifier.as_ref(), options.signature_policy)
@@ -400,8 +400,13 @@ impl SDJWTVerifier {
             .get(CNF_KEY)
             .and_then(Value::as_object)
             .cloned();
-        self.verified_claims = self.extract_sd_claims()?;
-        self.check_processed_payload(&options.required_claims)
+        let (claims, digests) = crate::processing::process_payload(
+            &self.sd_jwt_payload,
+            &self.sd_jwt_engine.hash_to_decoded_disclosure,
+        )?;
+        self.verified_claims = claims;
+        self.check_processed_payload(&options.required_claims)?;
+        Ok(digests)
     }
 
     /// Verifies the Issuer component and every link of `chain`; `open` allows several alternatives per link.
@@ -413,7 +418,7 @@ impl SDJWTVerifier {
         key_binding: Option<(String, String)>,
         options: &SDJWTVerifierOptions,
     ) -> Result<()> {
-        self.verify_issuer_component(options).await?;
+        let issuer_digests = self.verify_issuer_component(options).await?;
 
         let now = now_seconds()?;
         let mut preceding = PrecedingComponent {
@@ -429,7 +434,7 @@ impl SDJWTVerifier {
         };
         let mut delegation = SDJWTVerifiedDelegation::default();
         // A digest may appear in one component only.
-        let mut seen_digests: HashSet<String> = self.duplicate_hash_check.iter().cloned().collect();
+        let mut seen_digests: HashSet<String> = issuer_digests.into_iter().collect();
         let mut last_claims = Map::new();
         for (n, link) in chain.links.iter().enumerate() {
             let terminal_allowed = n + 1 == chain.links.len() && chain.trailing_kb_jwt.is_none();
@@ -690,245 +695,6 @@ impl SDJWTVerifier {
             .sd_jwt_engine
             .digest_algorithm
             .base64_hash(combined.as_bytes()))
-    }
-
-    fn extract_sd_claims(&mut self) -> Result<Value> {
-        for (key, value) in self.sd_jwt_payload.iter() {
-            if key == DIGEST_ALG_KEY {
-                continue;
-            }
-            Self::reject_nested_sd_alg(value)?;
-        }
-
-        self.duplicate_hash_check = Vec::new();
-        let claims: Value = self.sd_jwt_payload.clone().into_iter().collect();
-        let unpacked = DisclosureResolver::new(
-            &self.sd_jwt_engine.hash_to_decoded_disclosure,
-            &mut self.duplicate_hash_check,
-        )
-        .resolve(&claims)?;
-
-        // RFC 9901 §7.1 step 5: if any presented Disclosure was not
-        // referenced by digest value in the Issuer-signed JWT (directly or
-        // recursively via other Disclosures), the SD-JWT MUST be rejected.
-        // `duplicate_hash_check` accumulates every digest encountered during
-        // the recursive unpack, so any disclosure whose hash is absent from
-        // that list is unreferenced.
-        for disclosure_hash in self.sd_jwt_engine.hash_to_decoded_disclosure.keys() {
-            if !self.duplicate_hash_check.contains(disclosure_hash) {
-                return Err(Error::InvalidDisclosure(format!(
-                    "Disclosure was not referenced by any digest in the SD-JWT: {}",
-                    disclosure_hash
-                )));
-            }
-        }
-
-        Ok(unpacked)
-    }
-
-    fn reject_nested_sd_alg(value: &Value) -> Result<()> {
-        match value {
-            Value::Object(obj) => {
-                if obj.contains_key(DIGEST_ALG_KEY) {
-                    return Err(Error::DataFieldMismatch(format!(
-                        "`{}` is only allowed at the top level of the SD-JWT payload",
-                        DIGEST_ALG_KEY
-                    )));
-                }
-                obj.values().try_for_each(Self::reject_nested_sd_alg)
-            }
-            Value::Array(arr) => arr.iter().try_for_each(Self::reject_nested_sd_alg),
-            _ => Ok(()),
-        }
-    }
-}
-
-pub(crate) struct DisclosureResolver<'a> {
-    disclosures: &'a std::collections::HashMap<String, Value>,
-    duplicate_hash_check: &'a mut Vec<String>,
-    delegate_depth: Option<usize>,
-}
-
-impl<'a> DisclosureResolver<'a> {
-    pub(crate) fn new(
-        disclosures: &'a std::collections::HashMap<String, Value>,
-        seen: &'a mut Vec<String>,
-    ) -> Self {
-        Self {
-            disclosures,
-            duplicate_hash_check: seen,
-            delegate_depth: None,
-        }
-    }
-
-    #[cfg(feature = "delegate")]
-    pub(crate) fn resolve_delegate(mut self, payload: &Value) -> Result<Value> {
-        self.delegate_depth = Some(0);
-        self.resolve(payload)
-    }
-
-    pub(crate) fn resolve(&mut self, value: &Value) -> Result<Value> {
-        let Some(depth) = self.delegate_depth else {
-            return self.unpack_disclosed_claims(value);
-        };
-        // Bound the combined depth of independently decoded Disclosures.
-        if depth >= 128 {
-            return Err(Error::InvalidDisclosure(
-                "Delegate Payload nesting limit exceeded".into(),
-            ));
-        }
-        if value.get(DIGEST_ALG_KEY).is_some() {
-            return Err(Error::InvalidDisclosure("Nested `_sd_alg`".into()));
-        }
-        if value.get(SD_DIGESTS_KEY).is_some_and(|sd| !sd.is_array()) {
-            return Err(Error::InvalidDisclosure("`_sd` must be an array".into()));
-        }
-        self.delegate_depth = Some(depth + 1);
-        let result = self.unpack_disclosed_claims(value);
-        self.delegate_depth = Some(depth);
-        result
-    }
-
-    fn unpack_disclosed_claims(&mut self, sd_jwt_claims: &Value) -> Result<Value> {
-        match sd_jwt_claims {
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
-                Ok(sd_jwt_claims.to_owned())
-            }
-            Value::Array(arr) => self.unpack_disclosed_claims_in_array(arr),
-            Value::Object(obj) => self.unpack_disclosed_claims_in_object(obj),
-        }
-    }
-
-    fn unpack_disclosed_claims_in_array(&mut self, arr: &Vec<Value>) -> Result<Value> {
-        let mut claims = vec![];
-        for value in arr {
-            match value {
-                // case for SD objects in arrays
-                Value::Object(obj) if obj.contains_key(SD_LIST_PREFIX) => {
-                    if obj.len() > 1 {
-                        return Err(Error::InvalidDisclosure(
-                            "Disclosed claim object in an array must contain only one key"
-                                .to_string(),
-                        ));
-                    }
-
-                    let digest = obj.get(SD_LIST_PREFIX).unwrap();
-                    let disclosed_claim = self.unpack_from_digest(digest)?;
-                    if let Some(disclosed_claim) = disclosed_claim {
-                        claims.push(disclosed_claim);
-                    }
-                }
-                _ => {
-                    let claim = self.resolve(value)?;
-                    claims.push(claim);
-                }
-            }
-        }
-        Ok(Value::Array(claims))
-    }
-
-    fn unpack_disclosed_claims_in_object(
-        &mut self,
-        nested_sd_jwt_claims: &Map<String, Value>,
-    ) -> Result<Value> {
-        let mut disclosed_claims: Map<String, Value> = serde_json::Map::new();
-
-        for (key, value) in nested_sd_jwt_claims {
-            if key != SD_DIGESTS_KEY && key != DIGEST_ALG_KEY {
-                disclosed_claims.insert(key.to_owned(), self.resolve(value)?);
-            }
-        }
-
-        if let Some(Value::Array(digest_of_disclosures)) = nested_sd_jwt_claims.get(SD_DIGESTS_KEY)
-        {
-            self.unpack_from_digests(&mut disclosed_claims, digest_of_disclosures)?;
-        }
-
-        Ok(Value::Object(disclosed_claims))
-    }
-
-    fn unpack_from_digests(
-        &mut self,
-        pre_output: &mut Map<String, Value>,
-        digests_of_disclosures: &Vec<Value>,
-    ) -> Result<()> {
-        for digest in digests_of_disclosures {
-            let digest = digest
-                .as_str()
-                .ok_or(Error::ConversionError("str".to_string()))?;
-            if self.duplicate_hash_check.contains(&digest.to_string()) {
-                return Err(Error::DuplicateDigestError(digest.to_string()));
-            }
-            self.duplicate_hash_check.push(digest.to_string());
-
-            if let Some(value_for_digest) = self.disclosures.get(digest) {
-                let disclosure =
-                    value_for_digest
-                        .as_array()
-                        .ok_or(Error::InvalidArrayDisclosureObject(
-                            value_for_digest.to_string(),
-                        ))?;
-                if disclosure.len() != 3 {
-                    return Err(Error::InvalidDisclosure(format!(
-                        "Object-property Disclosure must be a 3-element array [salt, name, value]: {}",
-                        value_for_digest
-                    )));
-                }
-                let key = disclosure[1]
-                    .as_str()
-                    .ok_or(Error::ConversionError("str".to_string()))?
-                    .to_owned();
-                if key == SD_DIGESTS_KEY || key == SD_LIST_PREFIX {
-                    return Err(Error::InvalidDisclosure(format!(
-                        "Disclosure claim name must not be `_sd` or `...`: {}",
-                        key
-                    )));
-                }
-                let value = disclosure[2].clone();
-                if pre_output.contains_key(&key) {
-                    return Err(Error::DuplicateKeyError(key.to_string()));
-                }
-                let unpacked_value = self.resolve(&value)?;
-                pre_output.insert(key, unpacked_value);
-            } else {
-                debug!("Digest {:?} skipped as decoy", digest)
-            }
-        }
-
-        Ok(())
-    }
-
-    fn unpack_from_digest(&mut self, digest: &Value) -> Result<Option<Value>> {
-        let digest = digest
-            .as_str()
-            .ok_or(Error::ConversionError("str".to_string()))?;
-        if self.duplicate_hash_check.contains(&digest.to_string()) {
-            return Err(Error::DuplicateDigestError(digest.to_string()));
-        }
-        self.duplicate_hash_check.push(digest.to_string());
-
-        if let Some(value_for_digest) = self.disclosures.get(digest) {
-            let disclosure =
-                value_for_digest
-                    .as_array()
-                    .ok_or(Error::InvalidArrayDisclosureObject(
-                        value_for_digest.to_string(),
-                    ))?;
-            if disclosure.len() != 2 {
-                return Err(Error::InvalidArrayDisclosureObject(format!(
-                    "Array-element Disclosure must be a 2-element array [salt, value]: {}",
-                    value_for_digest
-                )));
-            }
-
-            let value = disclosure[1].clone();
-            let unpacked_value = self.resolve(&value)?;
-            return Ok(Some(unpacked_value));
-        } else {
-            debug!("Digest {:?} skipped as decoy", digest)
-        }
-
-        Ok(None)
     }
 }
 

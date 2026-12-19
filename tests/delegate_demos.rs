@@ -1658,8 +1658,8 @@ fn signer_with_header_hints(pem: &str) -> Box<dyn SDJWTSigner> {
         .with_x5c(vec![vec![1, 2, 3]])
         .with_jku("https://keys.example.com/jwks")
         .with_x5u("https://keys.example.com/cert")
-        .with_x5t("dGh1bWI")
-        .with_x5t_s256("dGh1bWIy"),
+        .with_x5t(&b64(&[1; 20]))
+        .with_x5t_s256(&b64(&[2; 32])),
     )
 }
 
