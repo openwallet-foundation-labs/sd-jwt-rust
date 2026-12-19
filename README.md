@@ -183,6 +183,20 @@ disclosable, which §9.7 permits, is not supported. If the claims carry a `cnf`
 with a `jwk` and `holder_key` is passed too, the two must be the same key;
 only the key parameters are compared, not members such as `kid` or `alg`.
 
+### Optional claims in a presentation
+
+`SDJWTHolder::create_presentation` fails if `claims_to_disclose` names a claim
+the SD-JWT does not carry. To disclose a claim only when it is there, give it
+the value `"optional"` instead of `true`:
+
+```rust
+let claims_to_disclose = json!({"given_name": true, "nickname": "optional"});
+```
+
+For an array claim, give one entry per element, such as
+`{"nationalities": [false, true]}` to disclose only the second. Positions refer
+to the array as a Verifier sees it, so decoy digests are not counted.
+
 ## Repository structure
 
 ### SD-JWT Rust crate
