@@ -191,7 +191,7 @@ impl SDJWTHolder {
     ///   whose value is `true` must exist in the SD-JWT; one whose value is the
     ///   string `"optional"` is disclosed if the SD-JWT carries it and skipped
     ///   otherwise. In an array, `"optional"` discloses the element at its
-    ///   position, like `true`.
+    ///   position, like `true`; positions do not count decoy digests.
     /// * `nonce` - Nonce to be used in the key-binding JWT
     /// * `aud` - Audience to be used in the key-binding JWT
     ///
@@ -358,6 +358,19 @@ impl SDJWTHolder {
         Ok(hash_to_disclosure)
     }
 
+    /// Whether an array element is a digest with no Disclosure (RFC 9901 §4.2.5).
+    fn is_decoy(&self, element: &Value) -> bool {
+        match element {
+            Value::Object(object) if object.len() == 1 => match object.get(SD_LIST_PREFIX) {
+                Some(Value::String(digest)) => {
+                    !self.sd_jwt_engine.hash_to_disclosure.contains_key(digest)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// The Disclosure a digest refers to; the digest is known to have one.
     fn disclosure_for_digest(&self, digest: &str) -> Result<&String> {
         self.sd_jwt_engine
@@ -372,6 +385,10 @@ impl SDJWTHolder {
         claims_to_disclose: &[Value],
     ) -> Result<Vec<String>> {
         let mut hash_to_disclosure: Vec<String> = Vec::new();
+        // Positions refer to the array as verified, so decoys are not counted.
+        let sd_jwt_claims = sd_jwt_claims
+            .iter()
+            .filter(|element| !self.is_decoy(element));
         for (claim_to_disclose, sd_jwt_claims) in claims_to_disclose.iter().zip(sd_jwt_claims) {
             match (claim_to_disclose, sd_jwt_claims) {
                 (request, Value::Object(sd_jwt_claims)) if is_disclose_request(request) => {
@@ -677,13 +694,11 @@ mod tests {
         assert_eq!(names, vec!["address", "country"]);
     }
 
-    #[test]
-    fn decoy_digest_in_array_does_not_panic() {
-        // RFC 9901 §4.2.5 allows decoy digests among array elements, and
-        // §7.1 step 3c.i says a digest with no Disclosure MUST be ignored.
-        // This Issuer does not put decoys in arrays, so one is injected into
-        // the payload; the Holder is built unverified as that breaks the
-        // Issuer signature.
+    /// `nationalities` issued as `[DE, US]`, then a decoy digest injected at position 0.
+    ///
+    /// This Issuer does not put decoys in arrays, so the payload is edited; the
+    /// Holder is built unverified as that breaks the Issuer signature.
+    fn nationalities_after_a_decoy() -> String {
         let sd_jwt = SDJWTIssuer::new(issuer_signer())
             .issue_sd_jwt(
                 name_and_nationalities(),
@@ -706,23 +721,37 @@ mod tests {
             json!({"...": "ZGVjb3ktZGlnZXN0LXdpdGgtbm8tZGlzY2xvc3VyZQ"}),
         );
         let payload = crate::utils::base64url_encode(&serde_json::to_vec(&payload).unwrap());
-        let sd_jwt = format!(
+        format!(
             "{}.{}.{}~{}",
             jwt_parts[0], payload, jwt_parts[2], disclosures
-        );
+        )
+    }
 
-        // Asking for the children of the decoy element is skipped the same way.
-        let nested_request = json!({"nationalities": [{"x": true}, true, true]});
-        let nested = present(sd_jwt.clone(), nested_request).unwrap();
-        assert_eq!(presented_disclosures(&nested).len(), 2);
-
-        let presentation = present(sd_jwt, json!({"nationalities": [true, true, true]})).unwrap();
-
-        let disclosed: Vec<Value> = presented_disclosures(&presentation)
+    fn disclosed_nationalities(claims_to_disclose: Value) -> Vec<Value> {
+        let presentation = present(nationalities_after_a_decoy(), claims_to_disclose).unwrap();
+        presented_disclosures(&presentation)
             .into_iter()
             .map(|disclosure| disclosure[1].clone())
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn decoy_digest_in_array_does_not_panic() {
+        // RFC 9901 §4.2.5 allows decoys among array elements; §7.1 step 3c.i ignores them.
+        let disclosed = disclosed_nationalities(json!({"nationalities": [true, true]}));
         assert_eq!(disclosed, vec![json!("DE"), json!("US")]);
+    }
+
+    #[test]
+    fn array_positions_do_not_count_decoys() {
+        // Positions refer to the array as verified, which has no decoys.
+        let second_only = disclosed_nationalities(json!({"nationalities": [false, true]}));
+        assert_eq!(second_only, vec![json!("US")]);
+        let first_only = disclosed_nationalities(json!({"nationalities": [true]}));
+        assert_eq!(first_only, vec![json!("DE")]);
+        let optional_second =
+            disclosed_nationalities(json!({"nationalities": [false, "optional"]}));
+        assert_eq!(optional_second, vec![json!("US")]);
     }
 
     #[test]

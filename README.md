@@ -157,6 +157,10 @@ the value `"optional"` instead of `true`:
 let claims_to_disclose = json!({"given_name": true, "nickname": "optional"});
 ```
 
+For an array claim, give one entry per element, such as
+`{"nationalities": [false, true]}` to disclose only the second. Positions refer
+to the array as a Verifier sees it, so decoy digests are not counted.
+
 ## Repository structure
 
 ### SD-JWT Rust crate
