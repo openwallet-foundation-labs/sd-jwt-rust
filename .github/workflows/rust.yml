@@ -24,3 +24,21 @@ jobs:
         run: cargo test -F aws_lc_rs --no-default-features --verbose
       - name: Build interop tool
         run: cargo build --manifest-path generate/Cargo.toml --verbose
+
+  wasm:
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v3
+      - name: Add wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Build (wasm32)
+        run: cargo build --target wasm32-unknown-unknown --verbose
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run tests (wasm32, Node)
+        run: wasm-pack test --node -- --test wasm
