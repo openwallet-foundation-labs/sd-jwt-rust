@@ -237,12 +237,8 @@ pub(crate) fn link_alternatives(
         stubs.push(serde_json::json!({ "...": digest }));
         disclosures.push(prepared.encoded);
         disclosures.extend(prepared.disclosures);
-        if object.contains_key(CNF_KEY) {
-            if !binds_a_jwk(&Value::Object(object)) {
-                return Err(Error::InvalidDelegatePayload(
-                    "a Delegate Payload alternative with `cnf` must bind a `cnf.jwk`".to_string(),
-                ));
-            }
+        if let Some(cnf) = object.get(CNF_KEY) {
+            parse_delegate_jwk(cnf)?;
             with_cnf += 1;
         }
     }
@@ -368,6 +364,24 @@ pub(crate) fn narrowed_alternative_binds_a_jwk(link: &ChainLink) -> Result<bool>
         &mut HashSet::new(),
     )?;
     Ok(binds_a_jwk(&Value::Object(alternatives.remove(0))))
+}
+
+pub(crate) fn parse_delegate_jwk(cnf: &Value) -> Result<(jsonwebtoken::jwk::Jwk, String)> {
+    let jwk = cnf
+        .get(crate::JWK_KEY)
+        .filter(|key| key.is_object())
+        .ok_or_else(|| Error::InvalidDelegatePayload("Expected a `cnf.jwk` object".into()))?;
+    if jwk.get("d").is_some() || jwk.get("kty").and_then(Value::as_str) == Some("oct") {
+        return Err(Error::InvalidDelegatePayload(
+            "Expected a public `cnf.jwk`".into(),
+        ));
+    }
+    let parsed = serde_json::from_value(jwk.clone())
+        .map_err(|_| Error::InvalidDelegatePayload("Invalid `cnf.jwk`".into()))?;
+    // Deserialization alone accepts incomplete keys as AlgorithmParameters::Other.
+    jsonwebtoken::DecodingKey::from_jwk(&parsed)
+        .map_err(|_| Error::InvalidDelegatePayload("Unsupported or malformed `cnf.jwk`".into()))?;
+    Ok((parsed, jwk.to_string()))
 }
 
 /// Whether `payload` has `cnf.jwk` as a JSON object.

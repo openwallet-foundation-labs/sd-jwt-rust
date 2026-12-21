@@ -969,19 +969,12 @@ fn bound_keys(
             }
             continue;
         }
-        let jwk = cnf
-            .and_then(Value::as_object)
-            .and_then(|cnf| cnf.get(JWK_KEY))
-            .filter(|jwk| jwk.is_object())
-            .ok_or_else(|| {
-                Error::InvalidDelegatePayload(format!(
-                    "chain link {n} has `typ` {KB_SD_JWT_KB_TYP_HEADER} but an alternative has no `cnf.jwk`"
-                ))
-            })?;
-        let parsed: Jwk = serde_json::from_value(jwk.clone()).map_err(|e| {
-            Error::InvalidDelegatePayload(format!("chain link {n}: `cnf.jwk`: {e}"))
+        let cnf = cnf.ok_or_else(|| {
+            Error::InvalidDelegatePayload(format!(
+            "chain link {n} has `typ` {KB_SD_JWT_KB_TYP_HEADER} but an alternative has no `cnf.jwk`"
+        ))
         })?;
-        keys.push((parsed, jwk.to_string()));
+        keys.push(delegate::parse_delegate_jwk(cnf)?);
     }
     Ok(keys)
 }

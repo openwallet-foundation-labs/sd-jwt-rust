@@ -1157,3 +1157,32 @@ async fn presenting_a_chain_refuses_a_claims_selection() {
         .unwrap();
     assert_eq!(presented, chain);
 }
+
+#[pollster::test]
+async fn invalid_delegate_jwk_is_rejected_before_signing() {
+    let mut holder = SDJWTHolder::new(
+        Box::new(issuer_verifier()),
+        Some(Box::new(FailingSigner)),
+        issue(SDJWTDigestAlgorithm::Sha256).await,
+        COMPACT,
+    )
+    .await
+    .unwrap();
+    for jwk in [
+        json!({}),
+        json!({"kty":"EC","crv":"P-256"}),
+        json!({"kty":"oct","k":"YWJj"}),
+        json!({"kty":"OKP","crv":"Ed25519","x":"!"}),
+    ] {
+        let err = delegate(
+            &mut holder,
+            vec![json!({"cnf":{"jwk":jwk}})],
+            None,
+            None,
+            ChainBindingMode::SdHash,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidDelegatePayload(_)), "{err:?}");
+    }
+}
