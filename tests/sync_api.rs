@@ -472,3 +472,48 @@ fn sync_prepared_disclosure_round_trips() {
         "read"
     );
 }
+
+#[cfg(feature = "delegate-transaction-data")]
+#[test]
+fn sync_delegate_transaction_round_trip() {
+    use sd_jwt_rs::{
+        DelegateDisclosure, DelegateFormat, DelegateTransactionData, DelegateTransactionRequest,
+        TransactionHashing,
+    };
+    let mut holder = SDJWTHolder::new(
+        verifier(&[K1]),
+        Some(signer(HOLDER_KEY, None)),
+        issued_by_k1(COMPACT),
+        COMPACT,
+    )
+    .unwrap();
+    let transaction = DelegateTransactionData::new(
+        vec!["id".into()],
+        DelegateFormat::DsdJwt,
+        DelegateDisclosure::new(json!({"scope":"read"})).unwrap(),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let request = DelegateTransactionRequest {
+        credential_id: "id".into(),
+        transactions: vec![transaction],
+        transaction_hashing: TransactionHashing::OpenId4Vp,
+    };
+    let chain = holder
+        .delegate_from_transaction_data(&request, AUD.into(), NONCE.into(), Default::default())
+        .unwrap();
+    let verified = SDJWTVerifier::verify_delegation_from_transaction_data(
+        verifier(&[K1]),
+        chain,
+        AUD.into(),
+        NONCE.into(),
+        &request,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        verified.delegation.unwrap().delegate_payloads[0][0]["scope"],
+        "read"
+    );
+}

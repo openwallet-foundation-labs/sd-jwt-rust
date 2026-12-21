@@ -612,6 +612,39 @@ impl SDJWTHolder {
         nonce: String,
         options: crate::DelegationOptions,
     ) -> Result<String> {
+        self.append_link(aud, nonce, options, |algorithm| {
+            Ok((
+                delegate::link_alternatives(disclosures, algorithm)?,
+                Map::new(),
+            ))
+        })
+        .await
+    }
+
+    /// Sign the delegation transactions approved for one credential.
+    #[cfg(feature = "delegate-transaction-data")]
+    pub async fn delegate_from_transaction_data(
+        &mut self,
+        request: &crate::DelegateTransactionRequest,
+        aud: String,
+        nonce: String,
+        mut options: crate::DelegationOptions,
+    ) -> Result<String> {
+        let (algorithm, alternatives, claims) = request.prepare(options.digest_algorithm)?;
+        options.digest_algorithm = Some(algorithm);
+        self.append_link(aud, nonce, options, |_| Ok((alternatives, claims)))
+            .await
+    }
+
+    async fn append_link(
+        &mut self,
+        aud: String,
+        nonce: String,
+        options: crate::DelegationOptions,
+        prepare: impl FnOnce(
+            crate::SDJWTDigestAlgorithm,
+        ) -> Result<(delegate::LinkAlternatives, Map<String, Value>)>,
+    ) -> Result<String> {
         let crate::DelegationOptions {
             claims_to_disclose,
             drop_disclosures,
@@ -699,9 +732,7 @@ impl SDJWTHolder {
             ),
         };
         let algorithm = digest_algorithm.unwrap_or(algorithm);
-        let alternatives = delegate::link_alternatives(disclosures, algorithm)?;
-
-        let mut payload = Map::new();
+        let (alternatives, mut payload) = prepare(algorithm)?;
         payload.insert(
             DELEGATE_PAYLOAD_KEY.to_owned(),
             Value::Array(alternatives.stubs),

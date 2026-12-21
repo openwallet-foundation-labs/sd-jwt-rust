@@ -5,6 +5,8 @@
 //! Delegate SD-JWT chains (draft-ietf-oauth-delegate-sd-jwt).
 
 mod disclosure;
+#[cfg(feature = "delegate-transaction-data")]
+pub(crate) mod transaction_data;
 use crate::error::{Error, Result};
 use crate::utils::jwt_payload_decode;
 use crate::verifier::DisclosureResolver;
@@ -204,6 +206,14 @@ pub(crate) fn link_alternatives(
     delegate_payloads: Vec<DelegateDisclosure>,
     algorithm: SDJWTDigestAlgorithm,
 ) -> Result<LinkAlternatives> {
+    build_alternatives(delegate_payloads, algorithm, false)
+}
+
+fn build_alternatives(
+    delegate_payloads: Vec<DelegateDisclosure>,
+    algorithm: SDJWTDigestAlgorithm,
+    require_complete: bool,
+) -> Result<LinkAlternatives> {
     if delegate_payloads.is_empty() {
         return Err(Error::InvalidDelegatePayload(
             "at least one Delegate Payload alternative is required".to_string(),
@@ -234,6 +244,11 @@ pub(crate) fn link_alternatives(
             &mut used,
         )?;
         check_used(&nested, &used)?;
+        if require_complete && nested.len() != used.len() {
+            return Err(Error::InvalidDelegatePayload(
+                "Missing requested nested Disclosure".into(),
+            ));
+        }
         stubs.push(serde_json::json!({ "...": digest }));
         disclosures.push(prepared.encoded);
         disclosures.extend(prepared.disclosures);

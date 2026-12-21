@@ -2455,3 +2455,237 @@ async fn prepared_disclosures_reject_invalid_or_unrelated_values() {
             .is_err());
     }
 }
+
+#[cfg(feature = "delegate-transaction-data")]
+#[pollster::test]
+async fn delegation_transaction_round_trip() {
+    use sd_jwt_rs::{
+        DelegateDisclosure, DelegateFormat, DelegateTransactionData, DelegateTransactionRequest,
+        EncodedDelegateTransaction, TransactionHashing,
+    };
+    let outer = b64(format!(r#"[ "salt", {} ]"#, bound_payload("B")).as_bytes());
+    let encoded = b64(format!(r#"{{ "type":"delegate","credential_ids":["car"],"format":"dSD-JWT+KB","delegate_payload_disclosure":"{outer}","transaction_data_hashes_alg":["sha-384"] }}"#).as_bytes());
+    let request = DelegateTransactionRequest {
+        credential_id: "car".into(),
+        transactions: vec![EncodedDelegateTransaction::parse(&encoded).unwrap()],
+        transaction_hashing: TransactionHashing::OpenId4Vp,
+    };
+    let mut alice = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY)).await;
+    let chain = alice
+        .delegate_from_transaction_data(
+            &request,
+            LINK_AUD.into(),
+            LINK_NONCE.into(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let parts = segments(&chain);
+    let claims = decode_part(&parts[1][0], 1);
+    assert_eq!(parts[1][1], outer);
+    assert_eq!(claims["_sd_alg"], "sha-384");
+    assert_eq!(claims["transaction_data_hashes_alg"], "sha-384");
+    assert_eq!(claims["transaction_data_hashes"], json!([sha384(&encoded)]));
+    let verify = |request| {
+        SDJWTVerifier::verify_delegation_from_transaction_data(
+            issuer_verifier(),
+            chain.clone(),
+            LINK_AUD.into(),
+            LINK_NONCE.into(),
+            request,
+            SDJWTVerifierOptions::default(),
+        )
+    };
+    verify(&request).await.unwrap();
+    let mut other = request.clone();
+    other.transactions[0] = request.transactions[0].transaction().encode().unwrap();
+    assert!(verify(&other).await.is_err());
+    let mut different = request.clone();
+    different.transactions[0] = DelegateTransactionData::new(
+        vec!["car".into()],
+        DelegateFormat::DsdJwtKb,
+        DelegateDisclosure::new(bound_payload("other")).unwrap(),
+    )
+    .unwrap()
+    .with_hash_algorithms(vec!["sha-384".into()])
+    .unwrap()
+    .encode()
+    .unwrap();
+    assert!(verify(&different).await.is_err());
+}
+
+#[cfg(feature = "delegate-transaction-data")]
+#[pollster::test]
+async fn transaction_alternatives_require_the_requested_disclosures() {
+    use sd_jwt_rs::{
+        DelegateDisclosure, DelegateFormat, DelegateTransactionData, DelegateTransactionRequest,
+        TransactionHashing,
+    };
+    let nested = b64(br#"["s1","scope","drive"]"#);
+    let outer = b64(json!(["s2",{"_sd":[sha256(&nested)]}])
+        .to_string()
+        .as_bytes());
+    let make = |disclosure| {
+        DelegateTransactionData::new(vec!["car".into()], DelegateFormat::DsdJwt, disclosure)
+            .unwrap()
+            .encode()
+            .unwrap()
+    };
+    let request = DelegateTransactionRequest {
+        credential_id: "car".into(),
+        transactions: vec![
+            make(DelegateDisclosure::from_encoded(outer.clone(), vec![nested]).unwrap()),
+            make(DelegateDisclosure::new(terminal_payload("B")).unwrap()),
+        ],
+        transaction_hashing: TransactionHashing::Disabled,
+    };
+    let mut alice = holder(issue(SDJWTDigestAlgorithm::Sha384).await, Some(HOLDER_KEY)).await;
+    let chain = alice
+        .delegate_from_transaction_data(
+            &request,
+            LINK_AUD.into(),
+            LINK_NONCE.into(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let claims = decode_part(&segments(&chain)[1][0], 1);
+    assert_eq!(claims["_sd_alg"], "sha-256");
+    assert!(!claims.contains_key("transaction_data_hashes"));
+    let verified = SDJWTVerifier::verify_delegation_from_transaction_data(
+        issuer_verifier(),
+        chain.clone(),
+        LINK_AUD.into(),
+        LINK_NONCE.into(),
+        &request,
+        SDJWTVerifierOptions::default(),
+    )
+    .await
+    .unwrap();
+    let delegation = verified.delegation.unwrap();
+    assert_eq!(delegation.delegate_payloads[0].len(), 2);
+    assert_eq!(delegation.delegate_payloads[0][0]["scope"], "drive");
+    let mut partial = request.clone();
+    partial.transactions.pop();
+    assert!(SDJWTVerifier::verify_delegation_from_transaction_data(
+        issuer_verifier(),
+        chain,
+        LINK_AUD.into(),
+        LINK_NONCE.into(),
+        &partial,
+        SDJWTVerifierOptions::default()
+    )
+    .await
+    .is_err());
+    partial.transactions[0] = make(DelegateDisclosure::from_encoded(outer, vec![]).unwrap());
+    assert!(alice
+        .delegate_from_transaction_data(
+            &partial,
+            LINK_AUD.into(),
+            LINK_NONCE.into(),
+            Default::default()
+        )
+        .await
+        .is_err());
+    let mut wrong = request.clone();
+    wrong.credential_id = "other".into();
+    assert!(alice
+        .delegate_from_transaction_data(
+            &wrong,
+            LINK_AUD.into(),
+            LINK_NONCE.into(),
+            Default::default()
+        )
+        .await
+        .is_err());
+}
+
+#[cfg(feature = "delegate-transaction-data")]
+#[rstest]
+#[case::optional_binding(sd_jwt_rs::DelegateFormat::DsdJwt)]
+#[case::required_binding(sd_jwt_rs::DelegateFormat::DsdJwtKb)]
+#[pollster::test]
+async fn transaction_hashes_match_in_any_order(#[case] format: sd_jwt_rs::DelegateFormat) {
+    use sd_jwt_rs::{
+        DelegateDisclosure, DelegateTransactionData, DelegateTransactionRequest, TransactionHashing,
+    };
+    use sha2::{Digest, Sha512};
+    let transactions = ["A", "B"]
+        .into_iter()
+        .map(|name| {
+            DelegateTransactionData::new(
+                vec!["car".into()],
+                format,
+                DelegateDisclosure::new(bound_payload(name)).unwrap(),
+            )
+            .unwrap()
+            .with_hash_algorithms(vec!["sha-512".into()])
+            .unwrap()
+            .encode()
+            .unwrap()
+        })
+        .collect();
+    let request = DelegateTransactionRequest {
+        credential_id: "car".into(),
+        transactions,
+        transaction_hashing: TransactionHashing::OpenId4Vp,
+    };
+    let mut alice = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY)).await;
+    let chain = alice
+        .delegate_from_transaction_data(
+            &request,
+            LINK_AUD.into(),
+            LINK_NONCE.into(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let verify = |input| {
+        SDJWTVerifier::verify_delegation_from_transaction_data(
+            issuer_verifier(),
+            input,
+            LINK_AUD.into(),
+            LINK_NONCE.into(),
+            &request,
+            Default::default(),
+        )
+    };
+    verify(chain.clone()).await.unwrap();
+    let hashes: Vec<_> = request
+        .transactions
+        .iter()
+        .map(|t| b64(&Sha512::digest(t.as_str().as_bytes())))
+        .collect();
+    let claims = decode_part(&link_jwt(&chain, 0), 1);
+    assert_eq!(claims["transaction_data_hashes_alg"], "sha-512");
+    assert_eq!(claims["transaction_data_hashes"], json!(hashes));
+    let decoy = edit_link(&chain, 0, HOLDER_KEY, |_, claims| {
+        claims
+            .get_mut("delegate_payload")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"...":b64(&Sha512::digest(b"decoy"))}));
+    });
+    verify(decoy).await.unwrap();
+    let missing_alg = edit_link(&chain, 0, HOLDER_KEY, |_, claims| {
+        claims.remove("transaction_data_hashes_alg");
+    });
+    assert!(verify(missing_alg).await.is_err());
+    let replace_hashes = |value| {
+        edit_link(&chain, 0, HOLDER_KEY, |_, claims| {
+            claims.insert("transaction_data_hashes".into(), value);
+        })
+    };
+    for invalid in [
+        json!([hashes[0]]),
+        json!([hashes[0], hashes[0]]),
+        json!([hashes[0], hashes[1], hashes[1]]),
+        json!([hashes[0], null]),
+    ] {
+        assert!(verify(replace_hashes(invalid)).await.is_err());
+    }
+    verify(replace_hashes(json!([hashes[1], hashes[0]])))
+        .await
+        .unwrap();
+}

@@ -299,6 +299,21 @@ impl SDJWTHolder {
         )?
     }
 
+    /// See [crate::SDJWTHolder::delegate_from_transaction_data].
+    #[cfg(feature = "delegate-transaction-data")]
+    pub fn delegate_from_transaction_data(
+        &mut self,
+        request: &crate::DelegateTransactionRequest,
+        aud: String,
+        nonce: String,
+        options: crate::DelegationOptions,
+    ) -> Result<String> {
+        run_ready(
+            self.0
+                .delegate_from_transaction_data(request, aud, nonce, options),
+        )?
+    }
+
     /// See [crate::SDJWTHolder::select_delegate_alternative].
     pub fn select_delegate_alternative(&mut self, index: usize) {
         self.0.select_delegate_alternative(index)
@@ -327,6 +342,29 @@ impl SDJWTVerifier {
 
 #[cfg(feature = "delegate")]
 impl SDJWTVerifier {
+    /// See [crate::SDJWTVerifier::verify_delegation_from_transaction_data].
+    #[cfg(feature = "delegate-transaction-data")]
+    pub fn verify_delegation_from_transaction_data(
+        signature_verifier: Box<dyn SDJWTSignatureVerifier>,
+        dsd_jwt: String,
+        expected_aud: String,
+        expected_nonce: String,
+        request: &crate::DelegateTransactionRequest,
+        options: SDJWTVerifierOptions,
+    ) -> Result<Self> {
+        run_ready(
+            crate::SDJWTVerifier::verify_delegation_from_transaction_data(
+                async_verifier(signature_verifier),
+                dsd_jwt,
+                expected_aud,
+                expected_nonce,
+                request,
+                options,
+            ),
+        )?
+        .map(Self::from_inner)
+    }
+
     /// See [crate::SDJWTVerifier::verify_delegation].
     pub fn verify_delegation(
         signature_verifier: Box<dyn SDJWTSignatureVerifier>,
