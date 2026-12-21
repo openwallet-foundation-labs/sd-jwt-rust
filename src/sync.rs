@@ -285,6 +285,20 @@ impl SDJWTHolder {
         ))?
     }
 
+    /// See [crate::SDJWTHolder::delegate_with_disclosures].
+    pub fn delegate_with_disclosures(
+        &mut self,
+        disclosures: Vec<crate::DelegateDisclosure>,
+        aud: String,
+        nonce: String,
+        options: crate::DelegationOptions,
+    ) -> Result<String> {
+        run_ready(
+            self.0
+                .delegate_with_disclosures(disclosures, aud, nonce, options),
+        )?
+    }
+
     /// See [crate::SDJWTHolder::select_delegate_alternative].
     pub fn select_delegate_alternative(&mut self, index: usize) {
         self.0.select_delegate_alternative(index)

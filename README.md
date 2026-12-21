@@ -325,6 +325,20 @@ them it is not checked.
 - `delegate(.., claims_to_disclose: None, ..)` forwards every Issuer
   Disclosure the Holder has.
 
+### Prepared Delegate Disclosures
+
+Use `DelegateDisclosure::from_encoded(outer, nested)` for an existing encoded
+Array Disclosure and its nested Disclosures. Pass one entry per alternative
+to `holder.delegate_with_disclosures(entries, aud, nonce, options)`. The
+Holder preserves the original encodings and checks each alternative's
+references before signing. Selecting an alternative keeps its reachable
+Disclosures in wire order. Omit optional nested Disclosures when preparing
+the entry to withhold them. Verifiers should require all policy-critical claims.
+
+`DelegationOptions::default()` inherits the preceding hash algorithm.
+Set `digest_algorithm` to choose a different algorithm for the new link.
+The binding hash still uses the preceding component's algorithm.
+
 Choices where the draft is unclear, and limits:
 
 | Topic | Behaviour |
@@ -339,7 +353,6 @@ Choices where the draft is unclear, and limits:
 Not implemented yet:
 
 - Chains in the JSON serialization (they are rejected).
-- Selective disclosure inside a Delegate Payload.
 - The OpenID4VP `transaction_data` profile.
 - Delegation-policy claims.
 

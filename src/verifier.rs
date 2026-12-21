@@ -627,7 +627,11 @@ impl SDJWTVerifier {
 
         self.duplicate_hash_check = Vec::new();
         let claims: Value = self.sd_jwt_payload.clone().into_iter().collect();
-        let unpacked = self.unpack_disclosed_claims(&claims)?;
+        let unpacked = DisclosureResolver::new(
+            &self.sd_jwt_engine.hash_to_decoded_disclosure,
+            &mut self.duplicate_hash_check,
+        )
+        .resolve(&claims)?;
 
         // RFC 9901 §7.1 step 5: if any presented Disclosure was not
         // referenced by digest value in the Issuer-signed JWT (directly or
@@ -662,6 +666,53 @@ impl SDJWTVerifier {
             _ => Ok(()),
         }
     }
+}
+
+pub(crate) struct DisclosureResolver<'a> {
+    disclosures: &'a std::collections::HashMap<String, Value>,
+    duplicate_hash_check: &'a mut Vec<String>,
+    delegate_depth: Option<usize>,
+}
+
+impl<'a> DisclosureResolver<'a> {
+    pub(crate) fn new(
+        disclosures: &'a std::collections::HashMap<String, Value>,
+        seen: &'a mut Vec<String>,
+    ) -> Self {
+        Self {
+            disclosures,
+            duplicate_hash_check: seen,
+            delegate_depth: None,
+        }
+    }
+
+    #[cfg(feature = "delegate")]
+    pub(crate) fn resolve_delegate(mut self, payload: &Value) -> Result<Value> {
+        self.delegate_depth = Some(0);
+        self.resolve(payload)
+    }
+
+    fn resolve(&mut self, value: &Value) -> Result<Value> {
+        let Some(depth) = self.delegate_depth else {
+            return self.unpack_disclosed_claims(value);
+        };
+        // Bound the combined depth of independently decoded Disclosures.
+        if depth >= 128 {
+            return Err(Error::InvalidDisclosure(
+                "Delegate Payload nesting limit exceeded".into(),
+            ));
+        }
+        if value.get(DIGEST_ALG_KEY).is_some() {
+            return Err(Error::InvalidDisclosure("Nested `_sd_alg`".into()));
+        }
+        if value.get(SD_DIGESTS_KEY).is_some_and(|sd| !sd.is_array()) {
+            return Err(Error::InvalidDisclosure("`_sd` must be an array".into()));
+        }
+        self.delegate_depth = Some(depth + 1);
+        let result = self.unpack_disclosed_claims(value);
+        self.delegate_depth = Some(depth);
+        result
+    }
 
     fn unpack_disclosed_claims(&mut self, sd_jwt_claims: &Value) -> Result<Value> {
         match sd_jwt_claims {
@@ -693,7 +744,7 @@ impl SDJWTVerifier {
                     }
                 }
                 _ => {
-                    let claim = self.unpack_disclosed_claims(value)?;
+                    let claim = self.resolve(value)?;
                     claims.push(claim);
                 }
             }
@@ -709,7 +760,7 @@ impl SDJWTVerifier {
 
         for (key, value) in nested_sd_jwt_claims {
             if key != SD_DIGESTS_KEY && key != DIGEST_ALG_KEY {
-                disclosed_claims.insert(key.to_owned(), self.unpack_disclosed_claims(value)?);
+                disclosed_claims.insert(key.to_owned(), self.resolve(value)?);
             }
         }
 
@@ -735,9 +786,7 @@ impl SDJWTVerifier {
             }
             self.duplicate_hash_check.push(digest.to_string());
 
-            if let Some(value_for_digest) =
-                self.sd_jwt_engine.hash_to_decoded_disclosure.get(digest)
-            {
+            if let Some(value_for_digest) = self.disclosures.get(digest) {
                 let disclosure =
                     value_for_digest
                         .as_array()
@@ -764,7 +813,7 @@ impl SDJWTVerifier {
                 if pre_output.contains_key(&key) {
                     return Err(Error::DuplicateKeyError(key.to_string()));
                 }
-                let unpacked_value = self.unpack_disclosed_claims(&value)?;
+                let unpacked_value = self.resolve(&value)?;
                 pre_output.insert(key, unpacked_value);
             } else {
                 debug!("Digest {:?} skipped as decoy", digest)
@@ -783,7 +832,7 @@ impl SDJWTVerifier {
         }
         self.duplicate_hash_check.push(digest.to_string());
 
-        if let Some(value_for_digest) = self.sd_jwt_engine.hash_to_decoded_disclosure.get(digest) {
+        if let Some(value_for_digest) = self.disclosures.get(digest) {
             let disclosure =
                 value_for_digest
                     .as_array()
@@ -798,7 +847,7 @@ impl SDJWTVerifier {
             }
 
             let value = disclosure[1].clone();
-            let unpacked_value = self.unpack_disclosed_claims(&value)?;
+            let unpacked_value = self.resolve(&value)?;
             return Ok(Some(unpacked_value));
         } else {
             debug!("Digest {:?} skipped as decoy", digest)

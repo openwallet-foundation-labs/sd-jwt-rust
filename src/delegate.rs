@@ -4,15 +4,17 @@
 
 //! Delegate SD-JWT chains (draft-ietf-oauth-delegate-sd-jwt).
 
-use crate::disclosure::SDJWTDisclosure;
+mod disclosure;
 use crate::error::{Error, Result};
-use crate::utils::{base64url_decode, jwt_payload_decode};
+use crate::utils::jwt_payload_decode;
+use crate::verifier::DisclosureResolver;
 use crate::{
     SDJWTCommon, SDJWTDigestAlgorithm, CNF_KEY, COMBINED_SERIALIZATION_FORMAT_SEPARATOR,
     DELEGATE_PAYLOAD_KEY, DIGEST_ALG_KEY, ISSUER_JWT_HASH_KEY, JWT_SEPARATOR, KB_DIGEST_KEY,
     KB_SD_JWT_KB_TYP_HEADER, KB_SD_JWT_TYP_HEADER, MAX_DELEGATE_ALTERNATIVES, MAX_DELEGATION_DEPTH,
     SD_LIST_PREFIX,
 };
+pub use disclosure::{DelegateDisclosure, DelegationOptions};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -193,13 +195,13 @@ pub(crate) struct LinkAlternatives {
     pub typ: &'static str,
     /// One `{"...": digest}` stub per alternative, in order.
     pub stubs: Vec<Value>,
-    /// One Disclosure per alternative, in order.
+    /// Outer and nested Disclosures in wire order.
     pub disclosures: Vec<String>,
 }
 
-/// Checks the Delegate Payload alternatives and turns each into an array-element Disclosure.
+/// Validate the alternatives and build link digests.
 pub(crate) fn link_alternatives(
-    delegate_payloads: Vec<Value>,
+    delegate_payloads: Vec<DelegateDisclosure>,
     algorithm: SDJWTDigestAlgorithm,
 ) -> Result<LinkAlternatives> {
     if delegate_payloads.is_empty() {
@@ -213,16 +215,30 @@ pub(crate) fn link_alternatives(
         )));
     }
     let mut with_cnf = 0;
-    for payload in &delegate_payloads {
-        let object = payload.as_object().ok_or_else(|| {
-            Error::InvalidDelegatePayload(
-                "each Delegate Payload alternative must be a JSON object".to_string(),
-            )
-        })?;
-        SDJWTCommon::check_for_sd_claim(payload)
-            .map_err(|e| Error::InvalidDelegatePayload(e.to_string()))?;
+    let mut seen = HashSet::new();
+    let mut stubs = Vec::with_capacity(delegate_payloads.len());
+    let mut disclosures = Vec::new();
+    let count = delegate_payloads.len();
+    for prepared in delegate_payloads {
+        let digest = algorithm.base64_hash(prepared.encoded.as_bytes());
+        if !seen.insert(digest.clone()) {
+            return Err(Error::DuplicateDigestError(digest));
+        }
+        let nested = index_disclosures(&prepared.disclosures, algorithm)?;
+        let mut used = HashSet::new();
+        let object = resolve_payload(
+            &prepared.payload()?,
+            algorithm,
+            &nested,
+            &mut seen,
+            &mut used,
+        )?;
+        check_used(&nested, &used)?;
+        stubs.push(serde_json::json!({ "...": digest }));
+        disclosures.push(prepared.encoded);
+        disclosures.extend(prepared.disclosures);
         if object.contains_key(CNF_KEY) {
-            if !binds_a_jwk(payload) {
+            if !binds_a_jwk(&Value::Object(object)) {
                 return Err(Error::InvalidDelegatePayload(
                     "a Delegate Payload alternative with `cnf` must bind a `cnf.jwk`".to_string(),
                 ));
@@ -230,7 +246,7 @@ pub(crate) fn link_alternatives(
             with_cnf += 1;
         }
     }
-    let typ = if with_cnf == delegate_payloads.len() {
+    let typ = if with_cnf == count {
         KB_SD_JWT_KB_TYP_HEADER
     } else if with_cnf == 0 {
         KB_SD_JWT_TYP_HEADER
@@ -239,15 +255,6 @@ pub(crate) fn link_alternatives(
             "either every Delegate Payload alternative has `cnf` or none has".to_string(),
         ));
     };
-    let mut stubs = Vec::with_capacity(delegate_payloads.len());
-    let mut disclosures = Vec::with_capacity(delegate_payloads.len());
-    for payload in delegate_payloads {
-        let disclosure = SDJWTDisclosure::new(None, payload, algorithm);
-        let mut stub = Map::new();
-        stub.insert(SD_LIST_PREFIX.to_owned(), Value::String(disclosure.hash));
-        stubs.push(Value::Object(stub));
-        disclosures.push(disclosure.raw_b64);
-    }
     Ok(LinkAlternatives {
         typ,
         stubs,
@@ -314,32 +321,33 @@ pub(crate) fn disclosed_alternative_digest(
     })
 }
 
-/// Keeps only the Disclosure of the alternative `selected` (`None`: the inline one); a Disclosure matching no stub is refused.
+/// Keep the chosen alternative and its reachable Disclosures in wire order.
 pub(crate) fn narrow_to_digest(link: &mut ChainLink, selected: Option<&str>) -> Result<()> {
     let algorithm = component_digest_algorithm(&link.payload)?;
-    let stubs: HashSet<String> = delegate_payload_digests(link)?
-        .into_iter()
-        .flatten()
-        .collect();
-    let mut found = selected.is_none();
-    for disclosure in &link.disclosures {
-        let digest = algorithm.base64_hash(disclosure.as_bytes());
-        if !stubs.contains(&digest) {
-            return Err(Error::InvalidInput(
-                "The link has a Disclosure that matches none of its Delegate Payload alternatives"
-                    .to_string(),
-            ));
+    let alternatives = resolve_link(
+        0,
+        &link.payload,
+        &link.disclosures,
+        algorithm,
+        true,
+        &mut HashSet::new(),
+    )
+    .map_err(|e| match e {
+        Error::InvalidDisclosure(_) => {
+            Error::InvalidInput("A Disclosure matches none of the alternatives".into())
         }
-        found |= Some(digest.as_str()) == selected;
-    }
-    if !found {
-        return Err(Error::InvalidInput(
-            "The selected Delegate Payload alternative has no Disclosure in the chain".to_string(),
-        ));
-    }
-    link.disclosures.retain(|disclosure| {
-        Some(algorithm.base64_hash(disclosure.as_bytes()).as_str()) == selected
-    });
+        other => other,
+    })?;
+    let chosen = alternatives
+        .into_iter()
+        .find(|a| a.digest.as_deref() == selected)
+        .ok_or_else(|| {
+            Error::InvalidInput(
+                "The selected Delegate Payload alternative has no Disclosure in the chain".into(),
+            )
+        })?;
+    link.disclosures
+        .retain(|raw| chosen.used.contains(&algorithm.base64_hash(raw.as_bytes())));
     Ok(())
 }
 
@@ -351,23 +359,15 @@ pub(crate) fn narrow_to_alternative(link: &mut ChainLink, index: usize) -> Resul
 
 /// Whether the one alternative left in a narrowed link binds a key with `cnf.jwk`.
 pub(crate) fn narrowed_alternative_binds_a_jwk(link: &ChainLink) -> Result<bool> {
-    let alternative = match (
-        delegate_payload_digests(link)?.as_slice(),
-        link.disclosures.as_slice(),
-    ) {
-        ([None], []) => link
-            .payload
-            .get(DELEGATE_PAYLOAD_KEY)
-            .and_then(Value::as_array)
-            .and_then(|elements| elements.first())
-            .cloned(),
-        (_, [disclosure]) => base64url_decode(disclosure)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|decoded| decoded.as_array().and_then(|d| d.get(1)).cloned()),
-        _ => None,
-    };
-    Ok(alternative.as_ref().is_some_and(binds_a_jwk))
+    let mut alternatives = resolve_alternatives(
+        0,
+        &link.payload,
+        &link.disclosures,
+        component_digest_algorithm(&link.payload)?,
+        false,
+        &mut HashSet::new(),
+    )?;
+    Ok(binds_a_jwk(&Value::Object(alternatives.remove(0))))
 }
 
 /// Whether `payload` has `cnf.jwk` as a JSON object.
@@ -422,11 +422,83 @@ fn payload_element(n: usize, element: &Value) -> Result<PayloadElement<'_>> {
     }
 }
 
-/// A Delegate Payload alternative must not use selective disclosure.
-fn checked_alternative(n: usize, alternative: &Map<String, Value>) -> Result<Map<String, Value>> {
-    SDJWTCommon::check_for_sd_claim(&Value::Object(alternative.clone()))
-        .map_err(|e| Error::InvalidDelegatePayload(format!("chain link {n}: {e}")))?;
-    Ok(alternative.clone())
+struct ResolvedAlternative {
+    payload: Map<String, Value>,
+    digest: Option<String>,
+    used: HashSet<String>,
+}
+
+fn index_disclosures(
+    disclosures: &[String],
+    algorithm: SDJWTDigestAlgorithm,
+) -> Result<HashMap<String, Value>> {
+    let mut indexed = HashMap::new();
+    for raw in disclosures {
+        let digest = algorithm.base64_hash(raw.as_bytes());
+        if indexed
+            .insert(digest.clone(), disclosure::decode(raw)?)
+            .is_some()
+        {
+            return Err(Error::DuplicateDigestError(digest));
+        }
+    }
+    Ok(indexed)
+}
+
+fn check_used(indexed: &HashMap<String, Value>, used: &HashSet<String>) -> Result<()> {
+    if indexed.keys().any(|digest| !used.contains(digest)) {
+        return Err(Error::InvalidDisclosure(
+            "Disclosure was not referenced by any digest of its link".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_payload(
+    value: &Value,
+    algorithm: SDJWTDigestAlgorithm,
+    indexed: &HashMap<String, Value>,
+    seen: &mut HashSet<String>,
+    used: &mut HashSet<String>,
+) -> Result<Map<String, Value>> {
+    if !value.is_object()
+        || value.get(DIGEST_ALG_KEY).is_some()
+        || value.get(SD_LIST_PREFIX).is_some()
+    {
+        return Err(Error::InvalidDelegatePayload(
+            "Invalid Delegate Payload object".into(),
+        ));
+    }
+    let mut nested = Vec::new();
+    let resolved = DisclosureResolver::new(indexed, &mut nested).resolve_delegate(value)?;
+    let digest_len = match algorithm {
+        SDJWTDigestAlgorithm::Sha256 => 32,
+        SDJWTDigestAlgorithm::Sha384 => 48,
+        SDJWTDigestAlgorithm::Sha512 => 64,
+    };
+    for digest in nested {
+        if crate::utils::base64url_decode(&digest)
+            .map(|bytes| bytes.len())
+            .ok()
+            != Some(digest_len)
+        {
+            return Err(Error::InvalidDelegatePayload(
+                "Invalid nested digest".into(),
+            ));
+        }
+        if !seen.insert(digest.clone()) {
+            return Err(Error::DuplicateDigestError(digest));
+        }
+        used.insert(digest);
+    }
+    SDJWTCommon::check_for_sd_claim(&resolved)
+        .map_err(|e| Error::InvalidDelegatePayload(e.to_string()))?;
+    match resolved {
+        Value::Object(object) => Ok(object),
+        _ => Err(Error::InvalidDelegatePayload(
+            "Expected a payload object".into(),
+        )),
+    }
 }
 
 /// The alternatives of a received link disclosed by its own Disclosures, in array order.
@@ -443,6 +515,20 @@ pub(crate) fn resolve_alternatives(
     open: bool,
     seen: &mut HashSet<String>,
 ) -> Result<Vec<Map<String, Value>>> {
+    Ok(resolve_link(n, claims, disclosures, algorithm, open, seen)?
+        .into_iter()
+        .map(|a| a.payload)
+        .collect())
+}
+
+fn resolve_link(
+    n: usize,
+    claims: &Map<String, Value>,
+    disclosures: &[String],
+    algorithm: SDJWTDigestAlgorithm,
+    open: bool,
+    seen: &mut HashSet<String>,
+) -> Result<Vec<ResolvedAlternative>> {
     let elements = claims
         .get(DELEGATE_PAYLOAD_KEY)
         .and_then(Value::as_array)
@@ -475,54 +561,48 @@ pub(crate) fn resolve_alternatives(
         )));
     }
 
-    // The link's own segment, indexed by digest under the link's `_sd_alg`.
-    let mut by_digest: HashMap<String, Value> = HashMap::new();
-    for disclosure in disclosures {
-        let decoded = base64url_decode(disclosure)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .ok_or_else(|| {
-                Error::InvalidDisclosure(format!(
-                    "chain link {n}: cannot decode Disclosure {disclosure}"
-                ))
-            })?;
-        let digest = algorithm.base64_hash(disclosure.as_bytes());
-        if by_digest.insert(digest.clone(), decoded).is_some() {
-            return Err(Error::DuplicateDigestError(digest));
-        }
-    }
-
+    let by_digest = index_disclosures(disclosures, algorithm)?;
     let mut resolved = Vec::new();
     let mut referenced = HashSet::new();
-    for element in &elements {
-        let digest = match element {
-            PayloadElement::Inline(object) => {
-                resolved.push(checked_alternative(n, object)?);
-                continue;
+    for element in elements {
+        let mut used = HashSet::new();
+        let (digest, payload) = match element {
+            PayloadElement::Inline(object) => (
+                None,
+                resolve_payload(
+                    &Value::Object(object.clone()),
+                    algorithm,
+                    &by_digest,
+                    seen,
+                    &mut used,
+                )?,
+            ),
+            PayloadElement::Stub(digest) => {
+                if !seen.insert(digest.to_owned()) {
+                    return Err(Error::DuplicateDigestError(digest.to_owned()));
+                }
+                let Some(disclosure) = by_digest.get(digest) else {
+                    continue;
+                };
+                let Some([Value::String(_), value]) = disclosure.as_array().map(Vec::as_slice)
+                else {
+                    return Err(Error::InvalidArrayDisclosureObject(format!(
+                        "chain link {n}: expected [salt, value]"
+                    )));
+                };
+                used.insert(digest.to_owned());
+                (
+                    Some(digest.to_owned()),
+                    resolve_payload(value, algorithm, &by_digest, seen, &mut used)?,
+                )
             }
-            PayloadElement::Stub(digest) => *digest,
         };
-        if !seen.insert(digest.to_owned()) {
-            return Err(Error::DuplicateDigestError(digest.to_owned()));
-        }
-        let Some(disclosure) = by_digest.get(digest) else {
-            continue;
-        };
-        referenced.insert(digest);
-        let value = match disclosure.as_array().map(Vec::as_slice) {
-            Some([_salt, value]) => value,
-            _ => {
-                return Err(Error::InvalidArrayDisclosureObject(format!(
-                    "chain link {n}: an alternative Disclosure must be [salt, value]: {disclosure}"
-                )))
-            }
-        };
-        let object = value.as_object().ok_or_else(|| {
-            Error::InvalidDelegatePayload(format!(
-                "chain link {n}: a disclosed alternative is not a JSON object"
-            ))
-        })?;
-        resolved.push(checked_alternative(n, object)?);
+        referenced.extend(used.iter().cloned());
+        resolved.push(ResolvedAlternative {
+            payload,
+            digest,
+            used,
+        });
     }
     if resolved.is_empty() || (!open && resolved.len() != 1) {
         return Err(Error::InvalidDelegatePayload(format!(
@@ -531,14 +611,7 @@ pub(crate) fn resolve_alternatives(
             resolved.len()
         )));
     }
-    if let Some(digest) = by_digest
-        .keys()
-        .find(|digest| !referenced.contains(digest.as_str()))
-    {
-        return Err(Error::InvalidDisclosure(format!(
-            "chain link {n}: Disclosure was not referenced by any digest of its link: {digest}"
-        )));
-    }
+    check_used(&by_digest, &referenced)?;
     Ok(resolved)
 }
 

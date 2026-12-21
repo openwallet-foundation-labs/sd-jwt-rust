@@ -2373,3 +2373,85 @@ fn sync_verifier_verifies_chains() {
     assert_eq!(delegation.delegate_payloads[0][0]["name"], "b");
     assert_eq!(delegation.cnfs.len(), 1);
 }
+
+#[pollster::test]
+async fn prepared_nested_disclosures_survive_selection_and_redelegation() {
+    use sd_jwt_rs::{DelegateDisclosure, DelegationOptions};
+    let mut alice = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY)).await;
+    let item = b64(br#"["s1", "drive"]"#);
+    let scope = b64(json!(["s2","scope",[{"...":sha384(&item)}]])
+        .to_string()
+        .as_bytes());
+    let mut payload = bound_payload("B");
+    payload["_sd"] = json!([sha384(&scope)]);
+    let outer = b64(format!(r#"[ "s3", {payload} ]"#).as_bytes());
+    let prepared =
+        DelegateDisclosure::from_encoded(outer.clone(), vec![item.clone(), scope.clone()]).unwrap();
+    let chain = alice
+        .delegate_with_disclosures(
+            vec![
+                DelegateDisclosure::new(bound_payload("A")).unwrap(),
+                prepared,
+            ],
+            LINK_AUD.into(),
+            LINK_NONCE.into(),
+            DelegationOptions {
+                digest_algorithm: Some(SDJWTDigestAlgorithm::Sha384),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let presentation = present(chain.clone(), ISSUER_KEY_2, 1).await;
+    let (without_kb, _) = presentation.rsplit_once('~').unwrap();
+    assert_eq!(
+        &segments(&format!("{without_kb}~"))[1][1..],
+        &[outer, item, scope]
+    );
+    let verified = verify_kb(presentation).await.unwrap();
+    assert_eq!(link_payload(&verified, 0)["scope"], json!(["drive"]));
+    let next = next_hop(
+        chain,
+        ISSUER_KEY_2,
+        1,
+        vec![terminal_payload("C")],
+        ChainBindingMode::SdHash,
+    )
+    .await;
+    assert_eq!(
+        link_payload(&verify(next).await.unwrap(), 0)["scope"],
+        json!(["drive"])
+    );
+}
+
+#[pollster::test]
+async fn prepared_disclosures_reject_invalid_or_unrelated_values() {
+    use sd_jwt_rs::{DelegateDisclosure, DelegationOptions};
+    let mut alice = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY)).await;
+    for invalid in [json!([3, {}]), json!(["s", 42]), json!(["s", "key", {}])] {
+        assert!(
+            DelegateDisclosure::from_encoded(b64(invalid.to_string().as_bytes()), vec![]).is_err()
+        );
+    }
+    let nested = b64(br#"["salt","scope","drive"]"#);
+    let digest = sha256(&nested);
+    for payload in [
+        json!({}),
+        json!({"_sd":[digest,digest]}),
+        json!({"_sd":[digest],"scope":"read"}),
+        json!({"_sd":[sha384(&nested)]}),
+        json!({"_sd":[digest],"_sd_alg":"sha-256"}),
+    ] {
+        let encoded = b64(json!(["outer", payload]).to_string().as_bytes());
+        let prepared = DelegateDisclosure::from_encoded(encoded, vec![nested.clone()]).unwrap();
+        assert!(alice
+            .delegate_with_disclosures(
+                vec![prepared],
+                LINK_AUD.into(),
+                LINK_NONCE.into(),
+                DelegationOptions::default()
+            )
+            .await
+            .is_err());
+    }
+}
