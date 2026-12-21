@@ -746,7 +746,7 @@ impl<'a> DisclosureResolver<'a> {
         self.resolve(payload)
     }
 
-    fn resolve(&mut self, value: &Value) -> Result<Value> {
+    pub(crate) fn resolve(&mut self, value: &Value) -> Result<Value> {
         let Some(depth) = self.delegate_depth else {
             return self.unpack_disclosed_claims(value);
         };

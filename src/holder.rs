@@ -52,6 +52,8 @@ pub struct SDJWTHolder {
     serialized_sd_jwt: String,
     #[cfg(feature = "delegate")]
     selected_alternative: usize,
+    #[cfg(feature = "delegate")]
+    withheld_disclosures: HashSet<String>,
 }
 
 impl SDJWTHolder {
@@ -172,6 +174,8 @@ impl SDJWTHolder {
             serialized_sd_jwt: "".to_string(),
             #[cfg(feature = "delegate")]
             selected_alternative: 0,
+            #[cfg(feature = "delegate")]
+            withheld_disclosures: HashSet::new(),
         };
 
         holder
@@ -215,7 +219,7 @@ impl SDJWTHolder {
     ///   string `"optional"` is disclosed if the SD-JWT carries it and skipped
     ///   otherwise. In an array, `"optional"` discloses the element at its
     ///   position, like `true`; positions do not count decoy digests. For a delegated
-    ///   SD-JWT it must be empty: its Disclosures are chosen when delegating.
+    ///   SD-JWT it must be empty; use `withhold_disclosures` instead.
     /// * `nonce` - Nonce to be used in the key-binding JWT
     /// * `aud` - Audience to be used in the key-binding JWT
     ///
@@ -238,7 +242,8 @@ impl SDJWTHolder {
         if self.sd_jwt_engine.delegation_chain.is_some() {
             if !claims_to_disclose.is_empty() {
                 return Err(Error::InvalidInput(
-                    "Disclosures of a Delegate SD-JWT are chosen when delegating".to_string(),
+                    "Disclosures of a Delegate SD-JWT are left out with `withhold_disclosures`"
+                        .to_string(),
                 ));
             }
             return self.create_chain_presentation(nonce, aud).await;
@@ -605,6 +610,8 @@ impl SDJWTHolder {
     }
 
     /// Delegate using the supplied encoded alternatives and their nested Disclosures.
+    ///
+    /// Top-level `iss`, `aud`, `exp`, `nbf` and `cnf` must not be selectively disclosable (RFC 9901 §9.7).
     pub async fn delegate_with_disclosures(
         &mut self,
         disclosures: Vec<crate::DelegateDisclosure>,
@@ -689,7 +696,7 @@ impl SDJWTHolder {
                     })
                     .transpose()?;
                 let mut chain =
-                    Self::redelegated_chain(chain, claims_to_disclose, drop_disclosures)?;
+                    self.redelegated_chain(chain, claims_to_disclose, drop_disclosures)?;
                 if let (Some(last), Some(selected)) = (chain.links.last_mut(), selected) {
                     if !delegate::link_binds_a_key(last)? {
                         return Err(Error::InvalidInput(
@@ -764,6 +771,16 @@ impl SDJWTHolder {
         self.selected_alternative = index;
     }
 
+    /// Chooses the Disclosures a presentation of the held chain leaves out.
+    ///
+    /// Takes encoded Disclosures; each call replaces the previous set, which is empty at first.
+    /// The last link's can always be withheld, an earlier component's only if the link after it
+    /// binds with `issuer_jwt_hash`. A Disclosure that is not in the chain or cannot be withheld
+    /// fails the presentation. [`SDJWTHolder::delegate`] uses its own `drop_disclosures` instead.
+    pub fn withhold_disclosures(&mut self, disclosures: HashSet<String>) {
+        self.withheld_disclosures = disclosures;
+    }
+
     /// The chain a first delegation starts from: the Issuer JWT and the forwarded Disclosures.
     fn first_hop_chain(
         &self,
@@ -787,9 +804,10 @@ impl SDJWTHolder {
         })
     }
 
-    /// The held chain with `drop_disclosures` removed where no `sd_hash` binding covers them.
+    /// The held chain prepared for another link, without `drop_disclosures`.
     fn redelegated_chain(
-        mut chain: DelegationChain,
+        &self,
+        chain: DelegationChain,
         claims_to_disclose: Option<Map<String, Value>>,
         drop_disclosures: Option<HashSet<String>>,
     ) -> Result<DelegationChain> {
@@ -799,7 +817,15 @@ impl SDJWTHolder {
                     .to_string(),
             ));
         }
-        let drops = drop_disclosures.unwrap_or_default();
+        self.without_disclosures(chain, &drop_disclosures.unwrap_or_default())
+    }
+
+    /// `chain` with `drops` removed where no `sd_hash` binding covers them.
+    fn without_disclosures(
+        &self,
+        mut chain: DelegationChain,
+        drops: &HashSet<String>,
+    ) -> Result<DelegationChain> {
         if drops.is_empty() {
             return Ok(chain);
         }
@@ -828,10 +854,42 @@ impl SDJWTHolder {
         }
         if dropped.len() != drops.len() {
             return Err(Error::InvalidInput(
-                "`drop_disclosures` names a Disclosure that is not in the chain".to_string(),
+                "A Disclosure to leave out is not in the chain".to_string(),
             ));
         }
+        self.check_earlier_components(&chain)?;
         Ok(chain)
+    }
+
+    /// Fails if a component before the last link has lost a Disclosure it needs.
+    fn check_earlier_components(&self, chain: &DelegationChain) -> Result<()> {
+        let incomplete = |component: usize, e: Error| {
+            Error::InvalidInput(format!(
+                "Chain component {component} is invalid without the Disclosures left out: {e}"
+            ))
+        };
+        delegate::ensure_referenced(
+            &self.sd_jwt_payload,
+            &chain.issuer_disclosures,
+            self.sd_jwt_engine.digest_algorithm,
+        )
+        .map_err(|e| incomplete(0, e))?;
+        let earlier = chain.links.len().saturating_sub(1);
+        for (n, link) in chain.links.iter().take(earlier).enumerate() {
+            delegate::component_digest_algorithm(&link.payload)
+                .and_then(|algorithm| {
+                    delegate::resolve_alternatives(
+                        n,
+                        &link.payload,
+                        &link.disclosures,
+                        algorithm,
+                        false,
+                        &mut HashSet::new(),
+                    )
+                })
+                .map_err(|e| incomplete(n + 1, e))?;
+        }
+        Ok(())
     }
 
     /// Presents the held chain with the selected alternative of its last link.
@@ -840,16 +898,20 @@ impl SDJWTHolder {
         nonce: Option<String>,
         aud: Option<String>,
     ) -> Result<String> {
-        let mut chain = self
+        let chain = self
             .sd_jwt_engine
             .delegation_chain
             .clone()
             .ok_or_else(|| Error::InvalidState("No delegation chain".to_string()))?;
-        let last = chain
-            .links
-            .last_mut()
-            .ok_or_else(|| Error::InvalidState("The delegation chain has no link".to_string()))?;
-        delegate::narrow_to_alternative(last, self.selected_alternative)?;
+        let no_link = || Error::InvalidState("The delegation chain has no link".to_string());
+        // The selection indexes the alternatives as received, before any is left out.
+        let selected = delegate::disclosed_alternative_digest(
+            chain.links.last().ok_or_else(no_link)?,
+            self.selected_alternative,
+        )?;
+        let mut chain = self.without_disclosures(chain, &self.withheld_disclosures)?;
+        let last = chain.links.last_mut().ok_or_else(no_link)?;
+        delegate::narrow_to_digest(last, selected.as_deref())?;
         let key_binding = match (nonce, aud) {
             (Some(nonce), Some(aud)) if delegate::link_binds_a_key(last)? => {
                 let algorithm = delegate::component_digest_algorithm(&last.payload)?;

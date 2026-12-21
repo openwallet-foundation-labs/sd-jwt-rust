@@ -318,6 +318,11 @@ impl SDJWTHolder {
     pub fn select_delegate_alternative(&mut self, index: usize) {
         self.0.select_delegate_alternative(index)
     }
+
+    /// See [crate::SDJWTHolder::withhold_disclosures].
+    pub fn withhold_disclosures(&mut self, disclosures: std::collections::HashSet<String>) {
+        self.0.withhold_disclosures(disclosures)
+    }
 }
 
 /// [crate::SDJWTVerifier] for a synchronous signature verifier.

@@ -303,8 +303,11 @@ or delegating again. The index counts the alternatives the link discloses, in
 order, and is the same index as in a Verifier's `delegation.delegate_payloads`.
 `SDJWTVerifier::verify_delegation` lets a Delegate Holder validate a chain it
 received while the last link's alternatives are still open. When presenting a
-chain, `create_presentation` takes an empty `claims_to_disclose`: the
-Disclosures were chosen when delegating.
+chain, `create_presentation` takes an empty `claims_to_disclose` and discloses
+everything the chosen alternative refers to. To leave Disclosures out, pass
+their encoded form to `withhold_disclosures(set)` first. The last link's can
+always be left out, an earlier component's only if the link after it binds
+with `ChainBindingMode::IssuerJwtHash`.
 
 **What a Verifier gets.** `SDJWTVerifier::new` and `new_with_options` reject
 a chain unless the options say `with_delegation(true)`. `verified_claims` always
@@ -339,7 +342,10 @@ Array Disclosure and its nested Disclosures. Pass one entry per alternative
 to `holder.delegate_with_disclosures(entries, aud, nonce, options)`. The
 Holder preserves the original encodings and checks each alternative's
 references before signing. To withhold an optional nested Disclosure, leave it
-out of the entry. Verifiers should require every claim their policy depends on.
+out of the entry. Top-level `iss`, `aud`, `exp`, `nbf` and `cnf`
+must be in plaintext in the payload: the Holder refuses to sign an alternative
+that makes one of them selectively disclosable (RFC 9901 §9.7). Other
+implementations may not, so Verifiers should require every claim their policy depends on.
 
 By default a new link uses the digest algorithm of the component before it.
 Set `digest_algorithm` in `DelegationOptions` to choose another. The binding

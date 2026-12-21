@@ -23,6 +23,9 @@ use std::collections::{HashMap, HashSet};
 pub(crate) const JSON_CHAIN_UNSUPPORTED: &str =
     "Delegate SD-JWT is only supported in Compact serialization";
 
+/// Top-level Delegate Payload claims that must be in plaintext (RFC 9901 §9.7).
+const CRITICAL_CLAIMS: [&str; 5] = ["iss", "aud", "exp", "nbf", CNF_KEY];
+
 /// How a link binds to the component before it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChainBindingMode {
@@ -236,14 +239,10 @@ fn build_alternatives(
         }
         let nested = index_disclosures(&prepared.disclosures, algorithm)?;
         let mut used = HashSet::new();
-        let object = resolve_payload(
-            &prepared.payload()?,
-            algorithm,
-            &nested,
-            &mut seen,
-            &mut used,
-        )?;
+        let payload = prepared.payload()?;
+        let object = resolve_payload(&payload, algorithm, &nested, &mut seen, &mut used)?;
         check_used(&nested, &used)?;
+        check_critical_claims(&payload, &object)?;
         if require_complete && nested.len() != used.len() {
             return Err(Error::InvalidDelegatePayload(
                 "Missing requested nested Disclosure".into(),
@@ -271,6 +270,18 @@ fn build_alternatives(
         stubs,
         disclosures,
     })
+}
+
+/// Fails if resolving Disclosures added or changed a critical claim of `payload`.
+fn check_critical_claims(payload: &Value, resolved: &Map<String, Value>) -> Result<()> {
+    for claim in CRITICAL_CLAIMS {
+        if payload.get(claim) != resolved.get(claim) {
+            return Err(Error::InvalidDelegatePayload(format!(
+                "`{claim}` must not be selectively disclosable"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The digest of each `delegate_payload` element, `None` for an inline one.
@@ -360,12 +371,6 @@ pub(crate) fn narrow_to_digest(link: &mut ChainLink, selected: Option<&str>) -> 
     link.disclosures
         .retain(|raw| chosen.used.contains(&algorithm.base64_hash(raw.as_bytes())));
     Ok(())
-}
-
-/// Keeps only the `index`-th disclosed alternative of the link, counted as a Verifier reports them.
-pub(crate) fn narrow_to_alternative(link: &mut ChainLink, index: usize) -> Result<()> {
-    let selected = disclosed_alternative_digest(link, index)?;
-    narrow_to_digest(link, selected.as_deref())
 }
 
 /// Whether the one alternative left in a narrowed link binds a key with `cnf.jwk`.
@@ -472,6 +477,18 @@ fn index_disclosures(
         }
     }
     Ok(indexed)
+}
+
+/// Fails unless every Disclosure is referenced from `payload`, directly or through another one.
+pub(crate) fn ensure_referenced(
+    payload: &Map<String, Value>,
+    disclosures: &[String],
+    algorithm: SDJWTDigestAlgorithm,
+) -> Result<()> {
+    let indexed = index_disclosures(disclosures, algorithm)?;
+    let mut referenced = Vec::new();
+    DisclosureResolver::new(&indexed, &mut referenced).resolve(&Value::Object(payload.clone()))?;
+    check_used(&indexed, &referenced.into_iter().collect())
 }
 
 fn check_used(indexed: &HashMap<String, Value>, used: &HashSet<String>) -> Result<()> {

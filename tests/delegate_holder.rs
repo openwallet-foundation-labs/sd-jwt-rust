@@ -19,10 +19,10 @@ use rstest::rstest;
 use sd_jwt_rs::error::{Error, Result};
 use sd_jwt_rs::issuer::ClaimsForSelectiveDisclosureStrategy;
 use sd_jwt_rs::{
-    async_trait, ChainBindingMode, SDJWTDigestAlgorithm, SDJWTHolder, SDJWTIssuer, SDJWTKeyWithAlg,
-    SDJWTSerializationFormat, SDJWTSignatureVerifierBuiltin, SDJWTSigner, SDJWTSignerBuiltin,
-    SDJWTSignerHeader, SDJWTVerifier, SDJWTVerifierOptions, DEFAULT_SIGNING_ALG,
-    MAX_DELEGATION_DEPTH,
+    async_trait, ChainBindingMode, DelegateDisclosure, DelegationOptions, SDJWTDigestAlgorithm,
+    SDJWTHolder, SDJWTIssuer, SDJWTKeyWithAlg, SDJWTSerializationFormat,
+    SDJWTSignatureVerifierBuiltin, SDJWTSigner, SDJWTSignerBuiltin, SDJWTSignerHeader,
+    SDJWTVerifier, SDJWTVerifierOptions, DEFAULT_SIGNING_ALG, MAX_DELEGATION_DEPTH,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256, Sha384};
@@ -1147,7 +1147,7 @@ async fn presenting_a_chain_refuses_a_claims_selection() {
     match result {
         Err(Error::InvalidInput(message)) => assert_eq!(
             message,
-            "Disclosures of a Delegate SD-JWT are chosen when delegating"
+            "Disclosures of a Delegate SD-JWT are left out with `withhold_disclosures`"
         ),
         other => panic!("expected InvalidInput, got {other:?}"),
     }
@@ -1185,4 +1185,321 @@ async fn invalid_delegate_jwk_is_rejected_before_signing() {
         .unwrap_err();
         assert!(matches!(err, Error::InvalidDelegatePayload(_)), "{err:?}");
     }
+}
+
+fn encode(value: Value) -> String {
+    URL_SAFE_NO_PAD.encode(value.to_string())
+}
+
+fn prepared(payload: Value, nested: &[&String]) -> DelegateDisclosure {
+    DelegateDisclosure::from_encoded(
+        encode(json!(["outer-salt", payload])),
+        nested.iter().map(|d| d.to_string()).collect(),
+    )
+    .unwrap()
+}
+
+async fn delegate_prepared(
+    holder: &mut SDJWTHolder,
+    alternatives: Vec<DelegateDisclosure>,
+    binding_mode: ChainBindingMode,
+) -> Result<String> {
+    holder
+        .delegate_with_disclosures(
+            alternatives,
+            LINK_AUD.to_owned(),
+            LINK_NONCE.to_owned(),
+            DelegationOptions {
+                binding_mode,
+                ..Default::default()
+            },
+        )
+        .await
+}
+
+fn assert_names_claim<T: std::fmt::Debug>(result: Result<T>, claim: &str) {
+    match result {
+        Err(Error::InvalidDelegatePayload(message)) => {
+            assert!(message.contains(&format!("`{claim}`")), "got: {message}")
+        }
+        other => panic!("expected InvalidDelegatePayload, got {other:?}"),
+    }
+}
+
+#[rstest]
+#[case("iss", json!("https://holder.example.com"))]
+#[case("aud", json!("https://shop.example.com"))]
+#[case("exp", json!(4102444800u64))]
+#[case("nbf", json!(1000))]
+#[case("cnf", json!({"jwk": jwk_of(ISSUER_PUBLIC_KEY_2)}))]
+#[pollster::test]
+async fn delegate_refuses_a_selectively_disclosable_critical_claim(
+    #[case] claim: &str,
+    #[case] value: Value,
+) {
+    let nested = encode(json!(["salt", claim, value]));
+    let mut holder = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY)).await;
+    let alternative = prepared(
+        json!({"scope": "read", "_sd": [sha256(&nested)]}),
+        &[&nested],
+    );
+    let result = delegate_prepared(&mut holder, vec![alternative], ChainBindingMode::SdHash).await;
+    assert_names_claim(result, claim);
+
+    // The same claim in plaintext is fine.
+    let mut payload = json!({"scope": "read"});
+    payload[claim] = value;
+    delegate(
+        &mut holder,
+        vec![payload],
+        None,
+        None,
+        ChainBindingMode::SdHash,
+    )
+    .await
+    .unwrap();
+}
+
+#[pollster::test]
+async fn delegate_refuses_digests_inside_a_critical_claim() {
+    let jwk = encode(json!(["salt", "jwk", jwk_of(ISSUER_PUBLIC_KEY_2)]));
+    let aud = encode(json!(["salt", "https://shop.example.com"]));
+    let mut holder = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY)).await;
+    for (claim, payload, nested) in [
+        ("cnf", json!({"cnf": {"_sd": [sha256(&jwk)]}}), &jwk),
+        ("aud", json!({"aud": [{"...": sha256(&aud)}]}), &aud),
+    ] {
+        let result = delegate_prepared(
+            &mut holder,
+            vec![prepared(payload, &[nested])],
+            ChainBindingMode::SdHash,
+        )
+        .await;
+        assert_names_claim(result, claim);
+    }
+}
+
+#[pollster::test]
+async fn critical_claim_names_below_the_top_level_stay_disclosable() {
+    let nested = encode(json!(["salt", "exp", "2030-01-01"]));
+    let payload = json!({"passport": {"_sd": [sha256(&nested)]}});
+    let mut holder = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY)).await;
+    delegate_prepared(
+        &mut holder,
+        vec![prepared(payload, &[&nested])],
+        ChainBindingMode::SdHash,
+    )
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "delegate-transaction-data")]
+#[pollster::test]
+async fn transaction_with_a_selectively_disclosable_exp_is_refused() {
+    use sd_jwt_rs::{
+        DelegateFormat, DelegateTransactionData, DelegateTransactionRequest, TransactionHashing,
+    };
+    let exp = encode(json!(["salt", "exp", 4102444800u64]));
+    let mut payload = bound_payload("a");
+    payload["_sd"] = json!([sha256(&exp)]);
+    let transaction = DelegateTransactionData::new(
+        vec!["car".to_owned()],
+        DelegateFormat::DsdJwtKb,
+        prepared(payload, &[&exp]),
+    )
+    .unwrap();
+    let request = DelegateTransactionRequest {
+        credential_id: "car".to_owned(),
+        transactions: vec![transaction.encode().unwrap()],
+        transaction_hashing: TransactionHashing::Disabled,
+    };
+    let mut holder = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY)).await;
+    let result = holder
+        .delegate_from_transaction_data(
+            &request,
+            LINK_AUD.to_owned(),
+            LINK_NONCE.to_owned(),
+            DelegationOptions::default(),
+        )
+        .await;
+    assert_names_claim(result, "exp");
+}
+
+/// A chain whose one alternative has the selectively disclosable claims `merchant` and
+/// `address`, the latter with a nested `city`; returned with these three Disclosures.
+async fn chain_with_nested_disclosures(binding_mode: ChainBindingMode) -> (String, [String; 3]) {
+    let merchant = encode(json!(["s1", "merchant", "acme"]));
+    let city = encode(json!(["s2", "city", "Denver"]));
+    let address = encode(json!(["s3", "address", {"_sd": [sha256(&city)]}]));
+    let mut payload = bound_payload("a");
+    payload["_sd"] = json!([sha256(&merchant), sha256(&address)]);
+    let alternative = prepared(payload, &[&merchant, &address, &city]);
+    let mut holder = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY)).await;
+    let chain = delegate_prepared(&mut holder, vec![alternative], binding_mode)
+        .await
+        .unwrap();
+    (chain, [merchant, address, city])
+}
+
+/// Presents `chain` with a final KB-JWT, without the `withheld` Disclosures.
+async fn present_without(chain: &str, withheld: &[&String]) -> Result<String> {
+    let mut holder = holder(chain.to_owned(), Some(ISSUER_KEY_2)).await;
+    holder.withhold_disclosures(withheld.iter().map(|d| d.to_string()).collect());
+    holder
+        .create_presentation(Map::new(), Some(NONCE.to_owned()), Some(AUD.to_owned()))
+        .await
+}
+
+async fn verify_presentation(presentation: String) -> SDJWTVerifier {
+    SDJWTVerifier::new_with_options(
+        Box::new(issuer_verifier()),
+        presentation,
+        Some(AUD.to_owned()),
+        Some(NONCE.to_owned()),
+        COMPACT,
+        SDJWTVerifierOptions::default().with_delegation(true),
+    )
+    .await
+    .unwrap()
+}
+
+#[pollster::test]
+async fn presentation_withholds_delegate_payload_disclosures() {
+    let (chain, [merchant, address, city]) =
+        chain_with_nested_disclosures(ChainBindingMode::SdHash).await;
+
+    let presentation = present_without(&chain, &[&merchant, &city]).await.unwrap();
+    assert!(!presentation.contains(&merchant) && !presentation.contains(&city));
+    let verified = verify_presentation(presentation).await;
+    let payload = &verified.delegation.unwrap().delegate_payloads[0][0];
+    assert_eq!(payload["name"], "a");
+    assert_eq!(payload["address"], json!({}));
+    assert!(!payload.contains_key("merchant"));
+
+    // Without a selection everything is presented.
+    let presentation = present_without(&chain, &[]).await.unwrap();
+    for disclosure in [&merchant, &address, &city] {
+        assert!(presentation.contains(disclosure));
+    }
+}
+
+#[pollster::test]
+async fn presentation_withholds_issuer_disclosures_only_under_issuer_jwt_hash() {
+    let (chain, _) = chain_with_nested_disclosures(ChainBindingMode::IssuerJwtHash).await;
+    let disclosure = segments(&chain)[0]
+        .iter()
+        .skip(1)
+        .find(|d| decode_disclosure(d)[1] == "email")
+        .unwrap()
+        .clone();
+    let verified =
+        verify_presentation(present_without(&chain, &[&disclosure]).await.unwrap()).await;
+    assert!(verified.verified_claims.get("email").is_none());
+    assert_eq!(verified.verified_claims["given_name"], "John");
+
+    let (chain, _) = chain_with_nested_disclosures(ChainBindingMode::SdHash).await;
+    let disclosure = segments(&chain)[0][1].clone();
+    let result = present_without(&chain, &[&disclosure]).await;
+    assert!(matches!(result, Err(Error::InvalidInput(_))), "{result:?}");
+}
+
+#[pollster::test]
+async fn presentation_refuses_a_withheld_set_that_breaks_the_chain() {
+    let (chain, [_, address, _]) = chain_with_nested_disclosures(ChainBindingMode::SdHash).await;
+    let payload = segments(&chain)[1][1].clone();
+    let unknown = "not-in-the-chain".to_owned();
+    // `city` is only referenced by `address`.
+    for withheld in [&address, &unknown] {
+        let result = present_without(&chain, &[withheld]).await;
+        assert!(matches!(result, Err(Error::InvalidInput(_))), "{result:?}");
+    }
+    let result = present_without(&chain, &[&payload]).await;
+    assert!(
+        matches!(result, Err(Error::InvalidDelegatePayload(_))),
+        "{result:?}"
+    );
+}
+
+#[pollster::test]
+async fn withheld_disclosures_keep_the_selected_alternative() {
+    let chain = first_hop(
+        vec![bound_payload("a"), bound_payload("b")],
+        ChainBindingMode::SdHash,
+    )
+    .await;
+    let first = segments(&chain)[1][1].clone();
+    let mut holder = holder(chain, Some(ISSUER_KEY_2)).await;
+    holder.select_delegate_alternative(1);
+    holder.withhold_disclosures(HashSet::from([first]));
+    let presentation = holder
+        .create_presentation(Map::new(), Some(NONCE.to_owned()), Some(AUD.to_owned()))
+        .await
+        .unwrap();
+    let verified = verify_presentation(presentation).await;
+    assert_eq!(
+        verified.delegation.unwrap().delegate_payloads[0][0]["name"],
+        "b"
+    );
+}
+
+/// Two links, each bound with `issuer_jwt_hash`, over an SD-JWT with a nested Issuer Disclosure.
+async fn droppable_chain() -> String {
+    let issued = SDJWTIssuer::new(signer(ISSUER_KEY))
+        .issue_sd_jwt(
+            json!({"iss": "https://issuer.example.com", "address": {"city": "Denver"}}),
+            ClaimsForSelectiveDisclosureStrategy::AllLevels,
+            Some(serde_json::from_value(holder_jwk()).unwrap()),
+            false,
+            COMPACT,
+        )
+        .await
+        .unwrap();
+    let mut chain = issued;
+    for (name, key) in [("a", HOLDER_KEY), ("b", ISSUER_KEY_2)] {
+        let mut holder = holder(chain, Some(key)).await;
+        chain = delegate(
+            &mut holder,
+            vec![bound_payload(name)],
+            None,
+            None,
+            ChainBindingMode::IssuerJwtHash,
+        )
+        .await
+        .unwrap();
+    }
+    chain
+}
+
+#[pollster::test]
+async fn earlier_components_stay_valid_when_disclosures_are_left_out() {
+    let chain = droppable_chain().await;
+    let parts = segments(&chain);
+    let address = parts[0][1..]
+        .iter()
+        .find(|d| decode_disclosure(d)[1] == "address")
+        .unwrap();
+    // The parent of a kept Disclosure, and an earlier link's only alternative.
+    for left_out in [address, &parts[1][1]] {
+        let presented = present_without(&chain, &[left_out]).await;
+        assert!(
+            matches!(presented, Err(Error::InvalidInput(_))),
+            "{presented:?}"
+        );
+        let delegated = delegate(
+            &mut holder(chain.clone(), Some(ISSUER_KEY_2)).await,
+            vec![terminal_payload("c")],
+            None,
+            Some(HashSet::from([left_out.clone()])),
+            ChainBindingMode::SdHash,
+        )
+        .await;
+        assert!(
+            matches!(delegated, Err(Error::InvalidInput(_))),
+            "{delegated:?}"
+        );
+    }
+
+    let all_issuer: Vec<&String> = parts[0][1..].iter().collect();
+    let verified = verify_presentation(present_without(&chain, &all_issuer).await.unwrap()).await;
+    assert!(verified.verified_claims.get("address").is_none());
 }
