@@ -58,16 +58,7 @@ struct DisclosureProcessor<'a> {
 
 impl DisclosureProcessor<'_> {
     fn process(&mut self, payload: &Map<String, Value>) -> Result<Value> {
-        for (key, value) in payload.iter() {
-            if key == DIGEST_ALG_KEY {
-                continue;
-            }
-            Self::reject_nested_sd_alg(value)?;
-        }
-
-        self.seen_digests = Vec::new();
-        let claims: Value = payload.clone().into_iter().collect();
-        let unpacked = self.unpack_disclosed_claims(&claims)?;
+        let unpacked = self.unpack_disclosed_claims_in_object(payload)?;
 
         // RFC 9901 §7.1 step 5: if any presented Disclosure was not
         // referenced by digest value in the Issuer-signed JWT (directly or
@@ -87,20 +78,13 @@ impl DisclosureProcessor<'_> {
         Ok(unpacked)
     }
 
-    fn reject_nested_sd_alg(value: &Value) -> Result<()> {
-        match value {
-            Value::Object(obj) => {
-                if obj.contains_key(DIGEST_ALG_KEY) {
-                    return Err(Error::DataFieldMismatch(format!(
-                        "`{}` is only allowed at the top level of the SD-JWT payload",
-                        DIGEST_ALG_KEY
-                    )));
-                }
-                obj.values().try_for_each(Self::reject_nested_sd_alg)
-            }
-            Value::Array(arr) => arr.iter().try_for_each(Self::reject_nested_sd_alg),
-            _ => Ok(()),
+    fn validate_salt(salt: &Value) -> Result<()> {
+        if !salt.is_string() {
+            return Err(Error::InvalidDisclosure(
+                "Disclosure salt must be a string".to_string(),
+            ));
         }
+        Ok(())
     }
 
     fn unpack_disclosed_claims(&mut self, sd_jwt_claims: &Value) -> Result<Value> {
@@ -121,6 +105,13 @@ impl DisclosureProcessor<'_> {
                 Ok(sd_jwt_claims.to_owned())
             }
             Value::Array(arr) => self.unpack_disclosed_claims_in_array(arr),
+            // The root enters unpack_disclosed_claims_in_object directly.
+            // Every object here is nested, including values from Disclosures.
+            Value::Object(obj) if obj.contains_key(DIGEST_ALG_KEY) => {
+                Err(Error::DataFieldMismatch(format!(
+                    "`{DIGEST_ALG_KEY}` is only allowed at the top level of the SD-JWT payload"
+                )))
+            }
             Value::Object(obj) => self.unpack_disclosed_claims_in_object(obj),
         }
     }
@@ -165,8 +156,10 @@ impl DisclosureProcessor<'_> {
             }
         }
 
-        if let Some(Value::Array(digest_of_disclosures)) = nested_sd_jwt_claims.get(SD_DIGESTS_KEY)
-        {
+        if let Some(sd) = nested_sd_jwt_claims.get(SD_DIGESTS_KEY) {
+            let digest_of_disclosures = sd.as_array().ok_or_else(|| {
+                Error::InvalidDisclosure("`_sd` must be an array of digest strings".to_string())
+            })?;
             self.unpack_from_digests(&mut disclosed_claims, digest_of_disclosures)?;
         }
 
@@ -200,13 +193,14 @@ impl DisclosureProcessor<'_> {
                         value_for_digest
                     )));
                 }
+                Self::validate_salt(&disclosure[0])?;
                 let key = disclosure[1]
                     .as_str()
                     .ok_or(Error::ConversionError("str".to_string()))?
                     .to_owned();
-                if key == SD_DIGESTS_KEY || key == SD_LIST_PREFIX {
+                if key == SD_DIGESTS_KEY || key == SD_LIST_PREFIX || key == DIGEST_ALG_KEY {
                     return Err(Error::InvalidDisclosure(format!(
-                        "Disclosure claim name must not be `_sd` or `...`: {}",
+                        "Disclosure claim name must not be `_sd`, `...`, or `_sd_alg`: {}",
                         key
                     )));
                 }
@@ -247,6 +241,7 @@ impl DisclosureProcessor<'_> {
                 )));
             }
 
+            Self::validate_salt(&disclosure[0])?;
             let value = disclosure[1].clone();
             let unpacked_value = self.unpack_disclosed_claims(&value)?;
             return Ok(Some(unpacked_value));

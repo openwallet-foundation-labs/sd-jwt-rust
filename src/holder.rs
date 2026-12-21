@@ -1118,6 +1118,54 @@ mod tests {
         }
     }
 
+    async fn assert_both_reject(token: String) {
+        let _ = holder_error(token.clone()).await;
+        assert!(crate::verifier::SDJWTVerifier::new(
+            Box::new(issuer_verifier()),
+            token,
+            None,
+            None,
+            SDJWTSerializationFormat::Compact,
+        )
+        .await
+        .is_err());
+    }
+
+    #[rstest::rstest]
+    #[case(json!({"_sd": "bad"}))]
+    #[case(json!({"address": {"_sd": null}}))]
+    #[pollster::test]
+    async fn reject_non_array_sd(#[case] mut payload: Value) {
+        payload["iss"] = json!("https://example.com/issuer");
+        assert_both_reject(signed_sd_jwt(payload, &[])).await;
+    }
+
+    #[rstest::rstest]
+    #[case(json!([123, "name", "Alice"]))]
+    #[case(json!(["salt", "address", {"_sd": {}}]))]
+    #[case(json!(["salt", "address", {"_sd_alg": "sha-512"}]))]
+    #[case(json!(["salt", "_sd_alg", "sha-384"]))]
+    #[pollster::test]
+    async fn reject_invalid_object_disclosure(#[case] content: Value) {
+        let (disclosure, digest) = disclosure_and_digest(content);
+        let payload = json!({
+            "iss": "https://example.com/issuer",
+            "_sd_alg": "sha-256",
+            "_sd": [digest]
+        });
+        assert_both_reject(signed_sd_jwt(payload, &[disclosure])).await;
+    }
+
+    #[pollster::test]
+    async fn reject_non_string_array_disclosure_salt() {
+        let (disclosure, digest) = disclosure_and_digest(json!([null, "DE"]));
+        let payload = json!({
+            "iss": "https://example.com/issuer",
+            "countries": [{"...": digest}]
+        });
+        assert_both_reject(signed_sd_jwt(payload, &[disclosure])).await;
+    }
+
     #[pollster::test]
     async fn holder_rejects_object_disclosure_with_two_elements() {
         // RFC 9901 §7.2 has the Holder process the SD-JWT as in §7.1.
