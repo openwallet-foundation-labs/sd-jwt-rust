@@ -688,13 +688,19 @@ impl SDJWTHolder {
 
         let mut chain = match self.sd_jwt_engine.delegation_chain.clone() {
             None => {
-                if !delegate::binds_a_jwk(&Value::Object(self.sd_jwt_payload.clone())) {
+                let chain = self.first_hop_chain(claims_to_disclose, drop_disclosures)?;
+                let forwarded = delegate::apply_disclosures(
+                    &self.sd_jwt_payload,
+                    &chain.issuer_disclosures,
+                    self.sd_jwt_engine.digest_algorithm,
+                )?;
+                if !delegate::binds_a_jwk(&forwarded) {
                     return Err(Error::InvalidInput(
                         "The SD-JWT binds no key (`cnf.jwk`), so it cannot be delegated"
                             .to_string(),
                     ));
                 }
-                self.first_hop_chain(claims_to_disclose, drop_disclosures)?
+                chain
             }
             Some(chain) => {
                 // The selection indexes the alternatives as received, before any drop.
@@ -878,11 +884,19 @@ impl SDJWTHolder {
                 "Chain component {component} is invalid without the Disclosures left out: {e}"
             ))
         };
-        delegate::ensure_referenced(
+        let binds_a_key = |payload: Value| {
+            if delegate::binds_a_jwk(&payload) {
+                Ok(())
+            } else {
+                Err(Error::InvalidInput("it binds no key (`cnf.jwk`)".into()))
+            }
+        };
+        delegate::apply_disclosures(
             &self.sd_jwt_payload,
             &chain.issuer_disclosures,
             self.sd_jwt_engine.digest_algorithm,
         )
+        .and_then(binds_a_key)
         .map_err(|e| incomplete(0, e))?;
         let earlier = chain.links.len().saturating_sub(1);
         for (n, link) in chain.links.iter().take(earlier).enumerate() {
@@ -897,6 +911,7 @@ impl SDJWTHolder {
                         &mut HashSet::new(),
                     )
                 })
+                .and_then(|mut alternatives| binds_a_key(Value::Object(alternatives.remove(0))))
                 .map_err(|e| incomplete(n + 1, e))?;
         }
         Ok(())

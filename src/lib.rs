@@ -602,7 +602,7 @@ impl SDJWTCommon {
         match the_object {
             Value::Object(obj) => {
                 for (key, value) in obj.iter() {
-                    if key == SD_DIGESTS_KEY || key == SD_LIST_PREFIX {
+                    if [SD_DIGESTS_KEY, SD_LIST_PREFIX, DIGEST_ALG_KEY].contains(&key.as_str()) {
                         return Err(Error::DataFieldMismatch(format!(
                             "Claim object cannot have `{}` field",
                             key
@@ -973,6 +973,7 @@ mod tests {
         for (claims, reserved) in [
             (json!({ "_sd": "x" }), "_sd"),
             (json!({ "...": "x" }), "..."),
+            (json!({ "address": [{ "_sd_alg": "sha-256" }] }), "_sd_alg"),
         ] {
             let err = SDJWTCommon::check_for_sd_claim(&claims).unwrap_err();
             assert!(

@@ -487,14 +487,14 @@ fn index_disclosures(
     Ok(indexed)
 }
 
-/// Fails unless every Disclosure is referenced from `payload`, directly or through another one.
-pub(crate) fn ensure_referenced(
+/// `payload` with `disclosures` applied; every one must be referenced, directly or through another.
+pub(crate) fn apply_disclosures(
     payload: &Map<String, Value>,
     disclosures: &[String],
     algorithm: SDJWTDigestAlgorithm,
-) -> Result<()> {
+) -> Result<Value> {
     let indexed = index_disclosures(disclosures, algorithm)?;
-    crate::processing::process_payload(payload, &indexed).map(|_| ())
+    crate::processing::process_payload(payload, &indexed).map(|(processed, _)| processed)
 }
 
 fn check_used(indexed: &HashMap<String, Value>, used: &HashSet<String>) -> Result<()> {

@@ -15,7 +15,7 @@ use std::time::Duration;
 use std::vec::Vec;
 
 use crate::crypto_provider::{SDJWTKeyRequest, SDJWTSignatureRole, SDJWTSignatureVerifier};
-use crate::utils::{now_seconds, numeric_date};
+use crate::utils::{base64url_decode, jwt_payload_decode, now_seconds, numeric_date};
 #[cfg(feature = "delegate")]
 use crate::{
     delegate::{self, DelegationChain},
@@ -127,6 +127,18 @@ fn check_kb_jwt_iat(iat: f64, now: u64, window: &KbJwtIatWindow) -> Result<()> {
     Ok(())
 }
 
+/// RFC 9901 §4: a non-empty final component must be a KB-JWT, even when it is not verified.
+fn check_key_binding_jwt_form(jwt: &str) -> Result<()> {
+    let header = SDJWTCommon::parse_protected_header(jwt)?;
+    if header.typ() != Some(KB_JWT_TYP_HEADER) {
+        return Err(Error::InvalidInput("Invalid header type".to_string()));
+    }
+    let (_, payload, signature) = SDJWTCommon::split_jwt(jwt)?;
+    jwt_payload_decode(&payload)?;
+    base64url_decode(&signature)?;
+    Ok(())
+}
+
 /// What a verified delegation chain contained; the Delegate Payloads are not merged into `verified_claims`.
 #[cfg(feature = "delegate")]
 #[non_exhaustive]
@@ -181,7 +193,9 @@ impl SDJWTVerifier {
     /// (General JSON) SD-JWT the signature verifier must know every signer's key;
     /// use [SDJWTVerifier::new_with_options] to accept fewer.
     ///
-    /// Without `expected_aud`/`expected_nonce`, a final KB-JWT, if present, is not verified, for chains as for a plain SD-JWT+KB.
+    /// Without `expected_aud`/`expected_nonce`, a final KB-JWT, if present, must be well-formed but is not verified, for chains as for a plain SD-JWT+KB.
+    ///
+    /// An `aud` in the Issuer-signed JWT is not checked; compare `verified_claims["aud"]` yourself.
     pub async fn new(
         signature_verifier: Box<dyn SDJWTSignatureVerifier>,
         sd_jwt_presentation: String,
@@ -248,6 +262,8 @@ impl SDJWTVerifier {
             verifier
                 .verify_key_binding_jwt(expected_aud, expected_nonce, &options.kb_iat_window)
                 .await?;
+        } else if let Some(kb_jwt) = &verifier.sd_jwt_engine.unverified_input_key_binding_jwt {
+            check_key_binding_jwt_form(kb_jwt)?;
         }
 
         Ok(verifier)
@@ -395,15 +411,12 @@ impl SDJWTVerifier {
         self.sd_jwt_engine
             .set_digest_algorithm(&self.sd_jwt_payload)?;
         self.sd_jwt_engine.create_hash_mappings()?;
-        self.holder_public_key_payload = self
-            .sd_jwt_payload
-            .get(CNF_KEY)
-            .and_then(Value::as_object)
-            .cloned();
         let (claims, digests) = crate::processing::process_payload(
             &self.sd_jwt_payload,
             &self.sd_jwt_engine.hash_to_decoded_disclosure,
         )?;
+        // RFC 9901 §9.7: `cnf` may have been selectively disclosed.
+        self.holder_public_key_payload = claims.get(CNF_KEY).and_then(Value::as_object).cloned();
         self.verified_claims = claims;
         self.check_processed_payload(&options.required_claims)?;
         Ok(digests)
@@ -509,6 +522,8 @@ impl SDJWTVerifier {
                 })
                 .await?;
             }
+        } else if let Some(kb_jwt) = &chain.trailing_kb_jwt {
+            check_key_binding_jwt_form(kb_jwt)?;
         }
 
         self.delegation = Some(delegation);
@@ -3046,5 +3061,116 @@ mod tests {
         .err()
         .expect("SHA-256 sd_hash must be rejected for a SHA-512 SD-JWT");
         assert!(err.to_string().contains("Invalid digest in KB-JWT"));
+    }
+
+    #[pollster::test]
+    async fn reject_a_final_component_that_is_not_a_kb_jwt() {
+        let sd_jwt = jsonwebtoken::encode(
+            &Header::new(Algorithm::ES256),
+            &json!({"iss": "https://example.com/issuer"}),
+            &es256_signing_key(),
+        )
+        .unwrap();
+        let encode = |json: &str| crate::utils::base64url_encode(json.as_bytes());
+        let kb_jwt = |typ: &str| {
+            let header = format!(r#"{{"alg":"ES256","typ":"{typ}"}}"#);
+            format!("{}.{}.c2ln", encode(&header), encode("{}"))
+        };
+        let verify = |last: String| {
+            SDJWTVerifier::new(
+                verifier_signature_verifier(),
+                format!("{sd_jwt}~{last}"),
+                None,
+                None,
+                SDJWTSerializationFormat::Compact,
+            )
+        };
+        // Without a final `~`, a Disclosure is the final component.
+        let disclosure = encode(r#"["salt", "name", "Alice"]"#);
+        for last in ["garbage".to_string(), disclosure, kb_jwt("JWT")] {
+            assert!(verify(last.clone()).await.is_err(), "accepted {last}");
+        }
+        // Controls: no KB-JWT, and a well-formed one that is not verified.
+        verify(String::new()).await.unwrap();
+        verify(kb_jwt("kb+jwt")).await.unwrap();
+    }
+
+    #[pollster::test]
+    async fn key_binding_uses_a_selectively_disclosed_cnf() {
+        let jwk: Value = serde_json::from_str(HOLDER_JWK_KEY_ED25519).unwrap();
+        let disclosure = crate::utils::base64url_encode(
+            json!(["salt", "cnf", {"jwk": jwk}]).to_string().as_bytes(),
+        );
+        let payload = json!({
+            "iss": "https://example.com/issuer",
+            "_sd": [crate::utils::base64_hash(disclosure.as_bytes())]
+        });
+        let jwt = jsonwebtoken::encode(
+            &Header::new(Algorithm::ES256),
+            &payload,
+            &es256_signing_key(),
+        )
+        .unwrap();
+        let mut holder = SDJWTHolder::new(
+            holder_verifier(),
+            Some(holder_kb_signer()),
+            format!("{jwt}~{disclosure}~"),
+            SDJWTSerializationFormat::Compact,
+        )
+        .await
+        .unwrap();
+        let (aud, nonce) = (Some("aud".to_string()), Some("nonce".to_string()));
+        for (disclose, accepted) in [(true, true), (false, false)] {
+            let claims = json!({ "cnf": disclose }).as_object().unwrap().clone();
+            let presentation = holder
+                .create_presentation(claims, nonce.clone(), aud.clone())
+                .await
+                .unwrap();
+            let result = SDJWTVerifier::new(
+                verifier_signature_verifier(),
+                presentation,
+                aud.clone(),
+                nonce.clone(),
+                SDJWTSerializationFormat::Compact,
+            )
+            .await;
+            assert_eq!(result.is_ok(), accepted, "{:?}", result.err());
+        }
+    }
+
+    #[pollster::test]
+    async fn nesting_is_limited_across_disclosures() {
+        let nest = |inner: Value| (0..60).fold(inner, |value, _| json!([value]));
+        let nested = |count: usize| {
+            let mut disclosures = String::new();
+            let mut value = nest(json!("end"));
+            for _ in 0..count {
+                let disclosure =
+                    crate::utils::base64url_encode(json!(["salt", value]).to_string().as_bytes());
+                let digest = crate::utils::base64_hash(disclosure.as_bytes());
+                value = nest(json!([{ "...": digest }]));
+                disclosures.push_str(&format!("{disclosure}~"));
+            }
+            let jwt = jsonwebtoken::encode(
+                &Header::new(Algorithm::ES256),
+                &json!({ "deep": value }),
+                &es256_signing_key(),
+            )
+            .unwrap();
+            SDJWTVerifier::new(
+                verifier_signature_verifier(),
+                format!("{jwt}~{disclosures}"),
+                None,
+                None,
+                SDJWTSerializationFormat::Compact,
+            )
+        };
+        nested(1).await.unwrap();
+        for count in [2, 1000] {
+            assert!(matches!(
+                nested(count).await,
+                Err(Error::InvalidDisclosure(_))
+            ));
+        }
     }
 }

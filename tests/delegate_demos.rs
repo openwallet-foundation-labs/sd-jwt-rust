@@ -2869,3 +2869,61 @@ async fn delegate_payload_nesting_is_limited_across_disclosures() {
     verify(deeply_nested_chain(1).await).await.unwrap();
     assert_invalid_disclosure(verify(deeply_nested_chain(2).await).await);
 }
+
+#[pollster::test]
+async fn chain_ending_in_a_jwt_that_is_not_a_kb_jwt_is_rejected() {
+    let chain = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
+    let presentation = present(chain, ISSUER_KEY_2, 0).await;
+    let (body, kb_jwt) = presentation.rsplit_once('~').unwrap();
+    // Control: a well-formed KB-JWT nobody asked for is not verified.
+    verify(presentation.clone()).await.unwrap();
+    let retyped = resign(kb_jwt, ISSUER_KEY_2, |header, _| {
+        header.insert("typ".to_owned(), json!("JWT"));
+    });
+    assert_input_error(verify(format!("{body}~{retyped}")).await, "header type");
+}
+
+#[pollster::test]
+async fn delegation_from_a_selectively_disclosed_cnf() {
+    let cnf = encode_disclosure(json!(["s", "cnf", {"jwk": holder_jwk()}]));
+    let jwt = sign_jws(
+        &as_map(json!({"alg": "ES256"})),
+        &as_map(json!({"iss": "https://issuer.example.com", "_sd": [sha256(&cnf)]})),
+        ISSUER_KEY,
+        Algorithm::ES256,
+    );
+    let issued = format!("{jwt}~{cnf}~");
+
+    // Forwarding the chain without the Issuer's `cnf` is refused.
+    let without_cnf = holder(issued.clone(), Some(HOLDER_KEY))
+        .await
+        .delegate(
+            vec![bound_payload("a")],
+            LINK_AUD.to_owned(),
+            LINK_NONCE.to_owned(),
+            Some(Map::new()),
+            None,
+            ChainBindingMode::IssuerJwtHash,
+        )
+        .await;
+    assert!(matches!(without_cnf, Err(Error::InvalidInput(m)) if m.contains("binds no key")));
+
+    let mut delegating = holder(issued, Some(HOLDER_KEY)).await;
+    let chain = delegate_with(
+        &mut delegating,
+        vec![bound_payload("a")],
+        None,
+        ChainBindingMode::IssuerJwtHash,
+    )
+    .await;
+    verify_kb(present(chain.clone(), ISSUER_KEY_2, 0).await)
+        .await
+        .unwrap();
+
+    let mut delegate_holder = holder(chain, Some(ISSUER_KEY_2)).await;
+    delegate_holder.withhold_disclosures(HashSet::from([cnf]));
+    let withheld = delegate_holder
+        .create_presentation(Map::new(), None, None)
+        .await;
+    assert!(matches!(withheld, Err(Error::InvalidInput(m)) if m.contains("binds no key")));
+}

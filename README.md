@@ -160,8 +160,10 @@ such as `ES256`), which is selected by the signer.
 
 ### Key Binding JWT freshness
 
-When a presentation carries a Key Binding JWT, the Verifier checks that its
-`iat` is within an acceptable window of its own clock (RFC 9901 §7.3 step 5e).
+When `expected_aud` and `expected_nonce` are given, the Verifier requires a Key
+Binding JWT and verifies it; without them, one that is present must be
+well-formed but is not verified. Verifying it includes checking that its `iat`
+is within an acceptable window of its own clock (RFC 9901 §7.3 step 5e).
 By default the Key Binding JWT may be at most 5 minutes old and at most 60
 seconds in the future. Use `SDJWTVerifier::new_with_options` to set a
 different window:
@@ -188,6 +190,10 @@ presentation that lacks one, or withholds its Disclosure, is rejected:
 ```rust
 let options = SDJWTVerifierOptions::default().with_required_claims(&["exp", "vct"]);
 ```
+
+The Verifier does not check an `aud` in the Issuer-signed JWT, because
+`expected_aud` applies only to the Key Binding JWT. If your Issuers set `aud`,
+compare `verified_claims["aud"]` with your own identifier.
 
 ### Claims that are always disclosed
 
@@ -330,7 +336,7 @@ Delegate Payload is written by a Holder, not by the Issuer.
 `delegation.cnfs` has one entry per link, aligned with `delegate_payloads`:
 the key(s) that link binds, empty for a terminal link. The final KB-JWT is
 verified only when `expected_aud` and `expected_nonce` are given; without
-them it is not checked.
+them it must only be well-formed.
 
 **Security notes.**
 

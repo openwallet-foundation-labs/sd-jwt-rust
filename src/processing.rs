@@ -22,14 +22,13 @@ pub(crate) fn process_payload(
         disclosures,
         seen_digests: Vec::new(),
         depth: 0,
-        max_depth: usize::MAX,
     };
     let unpacked = processor.process(payload)?;
     Ok((unpacked, processor.seen_digests))
 }
 
 /// Like [process_payload] for one Delegate Payload: `disclosures` may hold
-/// unreferenced ones, and the nesting depth is limited.
+/// unreferenced ones.
 #[cfg(feature = "delegate")]
 pub(crate) fn process_delegate_payload(
     payload: &Map<String, Value>,
@@ -39,21 +38,18 @@ pub(crate) fn process_delegate_payload(
         disclosures,
         seen_digests: Vec::new(),
         depth: 0,
-        max_depth: MAX_DELEGATE_PAYLOAD_DEPTH,
     };
     let unpacked = processor.unpack_disclosed_claims_in_object(payload)?;
     Ok((unpacked, processor.seen_digests))
 }
 
-/// The combined nesting depth of a Delegate Payload and its Disclosures.
-#[cfg(feature = "delegate")]
-const MAX_DELEGATE_PAYLOAD_DEPTH: usize = 128;
+/// The combined nesting depth of a payload and its Disclosures; one JSON text cannot exceed it.
+const MAX_NESTING_DEPTH: usize = 128;
 
 struct DisclosureProcessor<'a> {
     disclosures: &'a HashMap<String, Value>,
     seen_digests: Vec<String>,
     depth: usize,
-    max_depth: usize,
 }
 
 impl DisclosureProcessor<'_> {
@@ -89,7 +85,7 @@ impl DisclosureProcessor<'_> {
 
     fn unpack_disclosed_claims(&mut self, sd_jwt_claims: &Value) -> Result<Value> {
         self.depth += 1;
-        if self.depth >= self.max_depth {
+        if self.depth >= MAX_NESTING_DEPTH {
             return Err(Error::InvalidDisclosure(
                 "Payload nesting limit exceeded".to_string(),
             ));
