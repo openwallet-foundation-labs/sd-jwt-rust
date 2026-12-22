@@ -334,9 +334,9 @@ What each Delegate Holder was delegated is in `delegation.delegate_payloads`,
 one entry per link, and is never merged into `verified_claims`, because a
 Delegate Payload is written by a Holder, not by the Issuer.
 `delegation.cnfs` has one entry per link, aligned with `delegate_payloads`:
-the key(s) that link binds, empty for a terminal link. The final KB-JWT is
-verified only when `expected_aud` and `expected_nonce` are given; without
-them it must only be well-formed.
+the key(s) that link binds, empty for a last link of type `kb+sd-jwt`. The
+final KB-JWT is verified only when `expected_aud` and `expected_nonce` are
+given; without them it must only be well-formed.
 
 **Security notes.**
 
@@ -378,9 +378,9 @@ Choices where the draft is unclear, and limits:
 | Delegate Payload alternatives | Every alternative is a Disclosure, including a single one; a single inline element is still accepted |
 | Claims on a link | `iat`, `aud` and `nonce`; `iat` must not be in the future, with no maximum age |
 | Binding hashes | Computed with the preceding component's `_sd_alg` |
-| Disclosures | Each component's Disclosures are checked on their own |
+| Disclosures | Each component's digests and Disclosures are checked on their own, so two links may carry the same Disclosure |
 | Size | At most 32 links, and 32 alternatives per link |
-| `cnf` | All alternatives of a link either have `cnf` or none has |
+| `cnf` | The Holder signs a link only if all its alternatives have `cnf` or none has. In a received link of type `kb+sd-jwt`, `cnf` is reported in the payload but binds no key |
 
 Not implemented yet:
 

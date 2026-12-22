@@ -12,23 +12,21 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 /// The payload with every referenced Disclosure applied, after the checks of
-/// RFC 9901 §7.1 steps 2d to 5, and every digest found; `disclosures` maps
-/// digest to decoded Disclosure.
+/// RFC 9901 §7.1 steps 2d to 5; `disclosures` maps digest to decoded Disclosure.
 pub(crate) fn process_payload(
     payload: &Map<String, Value>,
     disclosures: &HashMap<String, Value>,
-) -> Result<(Value, Vec<String>)> {
-    let mut processor = DisclosureProcessor {
+) -> Result<Value> {
+    DisclosureProcessor {
         disclosures,
         seen_digests: Vec::new(),
         depth: 0,
-    };
-    let unpacked = processor.process(payload)?;
-    Ok((unpacked, processor.seen_digests))
+    }
+    .process(payload)
 }
 
-/// Like [process_payload] for one Delegate Payload: `disclosures` may hold
-/// unreferenced ones.
+/// Like [process_payload] for one Delegate Payload, with every digest found:
+/// `disclosures` may hold unreferenced ones.
 #[cfg(feature = "delegate")]
 pub(crate) fn process_delegate_payload(
     payload: &Map<String, Value>,

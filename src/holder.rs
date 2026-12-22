@@ -209,7 +209,7 @@ impl SDJWTHolder {
         self.sd_jwt_engine.create_hash_mappings()?;
 
         // RFC 9901 §7.2: the Holder processes the SD-JWT as defined in §7.1.
-        let (processed, _) = crate::processing::process_payload(
+        let processed = crate::processing::process_payload(
             &self.sd_jwt_payload,
             &self.sd_jwt_engine.hash_to_decoded_disclosure,
         )?;
@@ -908,7 +908,6 @@ impl SDJWTHolder {
                         &link.disclosures,
                         algorithm,
                         false,
-                        &mut HashSet::new(),
                     )
                 })
                 .and_then(|mut alternatives| binds_a_key(Value::Object(alternatives.remove(0))))

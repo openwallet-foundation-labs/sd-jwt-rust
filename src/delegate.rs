@@ -354,20 +354,14 @@ pub(crate) fn disclosed_alternative_digest(
 /// Keeps the chosen alternative and the Disclosures it refers to, in their original order.
 pub(crate) fn narrow_to_digest(link: &mut ChainLink, selected: Option<&str>) -> Result<()> {
     let algorithm = component_digest_algorithm(&link.payload)?;
-    let alternatives = resolve_link(
-        0,
-        &link.payload,
-        &link.disclosures,
-        algorithm,
-        true,
-        &mut HashSet::new(),
-    )
-    .map_err(|e| match e {
-        Error::InvalidDisclosure(_) => {
-            Error::InvalidInput("A Disclosure matches none of the alternatives".into())
-        }
-        other => other,
-    })?;
+    let alternatives = resolve_link(0, &link.payload, &link.disclosures, algorithm, true).map_err(
+        |e| match e {
+            Error::InvalidDisclosure(_) => {
+                Error::InvalidInput("A Disclosure matches none of the alternatives".into())
+            }
+            other => other,
+        },
+    )?;
     let chosen = alternatives
         .into_iter()
         .find(|a| a.digest.as_deref() == selected)
@@ -389,7 +383,6 @@ pub(crate) fn narrowed_alternative_binds_a_jwk(link: &ChainLink) -> Result<bool>
         &link.disclosures,
         component_digest_algorithm(&link.payload)?,
         false,
-        &mut HashSet::new(),
     )?;
     Ok(binds_a_jwk(&Value::Object(alternatives.remove(0))))
 }
@@ -494,7 +487,7 @@ pub(crate) fn apply_disclosures(
     algorithm: SDJWTDigestAlgorithm,
 ) -> Result<Value> {
     let indexed = index_disclosures(disclosures, algorithm)?;
-    crate::processing::process_payload(payload, &indexed).map(|(processed, _)| processed)
+    crate::processing::process_payload(payload, &indexed)
 }
 
 fn check_used(indexed: &HashMap<String, Value>, used: &HashSet<String>) -> Result<()> {
@@ -554,19 +547,17 @@ fn resolve_payload(
 
 /// The alternatives of a received link disclosed by its own Disclosures, in array order.
 ///
-/// RFC 9901 §7.1 steps 4 and 5 apply to the link's segment: no digest repeats,
-/// here or in an earlier component (`seen` holds theirs), and every Disclosure
-/// is referenced by one of the link's digests. Without `open`, exactly one
-/// alternative must be disclosed; with it, at least one.
+/// RFC 9901 §7.1 steps 4 and 5 apply to each link on its own: none of its
+/// digests repeats, and one of them references every Disclosure. Without
+/// `open`, exactly one alternative must be disclosed; with it, at least one.
 pub(crate) fn resolve_alternatives(
     n: usize,
     claims: &Map<String, Value>,
     disclosures: &[String],
     algorithm: SDJWTDigestAlgorithm,
     open: bool,
-    seen: &mut HashSet<String>,
 ) -> Result<Vec<Map<String, Value>>> {
-    Ok(resolve_link(n, claims, disclosures, algorithm, open, seen)?
+    Ok(resolve_link(n, claims, disclosures, algorithm, open)?
         .into_iter()
         .map(|a| a.payload)
         .collect())
@@ -578,7 +569,6 @@ fn resolve_link(
     disclosures: &[String],
     algorithm: SDJWTDigestAlgorithm,
     open: bool,
-    seen: &mut HashSet<String>,
 ) -> Result<Vec<ResolvedAlternative>> {
     let elements = claims
         .get(DELEGATE_PAYLOAD_KEY)
@@ -614,6 +604,7 @@ fn resolve_link(
 
     let by_digest = index_disclosures(disclosures, algorithm)?;
     let mut resolved = Vec::new();
+    let mut seen = HashSet::new();
     let mut referenced = HashSet::new();
     for element in elements {
         let mut used = HashSet::new();
@@ -624,7 +615,7 @@ fn resolve_link(
                     &Value::Object(object.clone()),
                     algorithm,
                     &by_digest,
-                    seen,
+                    &mut seen,
                     &mut used,
                 )?,
             ),
@@ -644,7 +635,7 @@ fn resolve_link(
                 used.insert(digest.to_owned());
                 (
                     Some(digest.to_owned()),
-                    resolve_payload(value, algorithm, &by_digest, seen, &mut used)?,
+                    resolve_payload(value, algorithm, &by_digest, &mut seen, &mut used)?,
                 )
             }
         };

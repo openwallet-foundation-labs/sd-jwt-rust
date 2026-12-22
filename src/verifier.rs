@@ -6,8 +6,6 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::{SDJWTSerializationFormat, SDJWTSignaturePolicy};
 use serde_json::{Map, Value};
-#[cfg(feature = "delegate")]
-use std::collections::HashSet;
 use std::ops::Add;
 use std::option::Option;
 use std::string::String;
@@ -146,7 +144,7 @@ fn check_key_binding_jwt_form(jwt: &str) -> Result<()> {
 pub struct SDJWTVerifiedDelegation {
     /// One entry per link, in order: its disclosed Delegate Payload alternative(s); only the last may have several.
     pub delegate_payloads: Vec<Vec<Map<String, Value>>>,
-    /// One entry per link, aligned with `delegate_payloads`: the key(s) its resolved alternative(s) bind, empty for a terminal link.
+    /// One entry per link, aligned with `delegate_payloads`: the key(s) its resolved alternative(s) bind, empty for a link of `typ` `kb+sd-jwt`, even if it has `cnf`.
     pub cnfs: Vec<Vec<Jwk>>,
 }
 
@@ -399,11 +397,8 @@ impl SDJWTVerifier {
         Ok(verifier)
     }
 
-    /// Verifies the Issuer-signed JWT, unpacks it with the parsed Disclosures and returns its digests.
-    async fn verify_issuer_component(
-        &mut self,
-        options: &SDJWTVerifierOptions,
-    ) -> Result<Vec<String>> {
+    /// Verifies the Issuer-signed JWT and unpacks it with the parsed Disclosures.
+    async fn verify_issuer_component(&mut self, options: &SDJWTVerifierOptions) -> Result<()> {
         self.sd_jwt_payload = self
             .sd_jwt_engine
             .process_issuer_jwt(self.signature_verifier.as_ref(), options.signature_policy)
@@ -411,15 +406,14 @@ impl SDJWTVerifier {
         self.sd_jwt_engine
             .set_digest_algorithm(&self.sd_jwt_payload)?;
         self.sd_jwt_engine.create_hash_mappings()?;
-        let (claims, digests) = crate::processing::process_payload(
+        let claims = crate::processing::process_payload(
             &self.sd_jwt_payload,
             &self.sd_jwt_engine.hash_to_decoded_disclosure,
         )?;
         // RFC 9901 §9.7: `cnf` may have been selectively disclosed.
         self.holder_public_key_payload = claims.get(CNF_KEY).and_then(Value::as_object).cloned();
         self.verified_claims = claims;
-        self.check_processed_payload(&options.required_claims)?;
-        Ok(digests)
+        self.check_processed_payload(&options.required_claims)
     }
 
     /// Verifies the Issuer component and every link of `chain`; `open` allows several alternatives per link.
@@ -431,7 +425,7 @@ impl SDJWTVerifier {
         key_binding: Option<(String, String)>,
         options: &SDJWTVerifierOptions,
     ) -> Result<()> {
-        let issuer_digests = self.verify_issuer_component(options).await?;
+        self.verify_issuer_component(options).await?;
 
         let now = now_seconds()?;
         let mut preceding = PrecedingComponent {
@@ -446,8 +440,6 @@ impl SDJWTVerifier {
                 .unwrap_or_default(),
         };
         let mut delegation = SDJWTVerifiedDelegation::default();
-        // A digest may appear in one component only.
-        let mut seen_digests: HashSet<String> = issuer_digests.into_iter().collect();
         let mut last_claims = Map::new();
         for (n, link) in chain.links.iter().enumerate() {
             let terminal_allowed = n + 1 == chain.links.len() && chain.trailing_kb_jwt.is_none();
@@ -464,7 +456,6 @@ impl SDJWTVerifier {
                 &link.disclosures,
                 algorithm,
                 open && n + 1 == chain.links.len(),
-                &mut seen_digests,
             )?;
             check_chain_validity(n, &claims, now)?;
             for alternative in &alternatives {
@@ -807,25 +798,19 @@ fn check_chain_validity(n: usize, payload: &Map<String, Value>, now: u64) -> Res
     Ok(())
 }
 
-/// The `cnf.jwk` each alternative of a delegable link binds; a terminal link's alternatives bind none.
+/// The `cnf.jwk` each alternative of a delegable link binds; a terminal link binds none, even with `cnf`.
 #[cfg(feature = "delegate")]
 fn bound_keys(
     n: usize,
     delegable: bool,
     alternatives: &[Map<String, Value>],
 ) -> Result<Vec<(Jwk, String)>> {
+    if !delegable {
+        return Ok(Vec::new());
+    }
     let mut keys = Vec::new();
     for alternative in alternatives {
-        let cnf = alternative.get(CNF_KEY);
-        if !delegable {
-            if cnf.is_some() {
-                return Err(Error::InvalidDelegatePayload(format!(
-                    "chain link {n} has `typ` {KB_SD_JWT_TYP_HEADER} but an alternative has `cnf`"
-                )));
-            }
-            continue;
-        }
-        let cnf = cnf.ok_or_else(|| {
+        let cnf = alternative.get(CNF_KEY).ok_or_else(|| {
             Error::InvalidDelegatePayload(format!(
             "chain link {n} has `typ` {KB_SD_JWT_KB_TYP_HEADER} but an alternative has no `cnf.jwk`"
         ))
