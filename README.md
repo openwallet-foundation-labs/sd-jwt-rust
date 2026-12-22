@@ -14,10 +14,10 @@ async fn demo() {
     let mut issuer = SDJWTIssuer::new(issuer_signer);
     let sd_jwt = issuer.issue_sd_jwt(claims, ClaimsForSelectiveDisclosureStrategy::AllLevels, holder_jwk, add_decoy, SDJWTSerializationFormat::Compact).await.unwrap();
 
-    let holder_verifier = Box::new(SDJWTSignatureVerifierBuiltin::new(&["ES256"], None)
+    let issuer_signature_verifier = Box::new(SDJWTSignatureVerifierBuiltin::new(&["ES256"], None)
         .with_issuer_verifying_key(SDJWTKeyWithAlg::new(issuer_public_key.clone(), "ES256")).unwrap());
     // `None`: no Key Binding signer, as this presentation has no Key Binding JWT.
-    let mut holder = SDJWTHolder::new(holder_verifier, None, sd_jwt, SDJWTSerializationFormat::Compact).await.unwrap();
+    let mut holder = SDJWTHolder::new(issuer_signature_verifier, None, sd_jwt, SDJWTSerializationFormat::Compact).await.unwrap();
     let presentation = holder.create_presentation(claims_to_disclosure, None, None).await.unwrap();
 
     let verifier = Box::new(SDJWTSignatureVerifierBuiltin::new(&["ES256"], None)
@@ -271,22 +271,28 @@ it will change with the draft.
 
 ```rust
 async fn delegate_present_verify() -> Result<()> {
-    // The Holder's Key Binding signer signs the link.
-    let mut holder = SDJWTHolder::new(issuer_verifier, Some(holder_signer), sd_jwt, SDJWTSerializationFormat::Compact).await?;
+    // `signature_verifier()` returns a signature verifier that trusts the Issuer's key.
+
+    // Holder: delegate to the key in `cnf`. `None, None` forwards every Issuer Disclosure.
+    let mut holder = SDJWTHolder::new(signature_verifier(), Some(holder_signer), sd_jwt, SDJWTSerializationFormat::Compact).await?;
     let payload = json!({"scope": "read", "cnf": {"jwk": delegate_jwk}});
-    let chain = holder.delegate(vec![payload], aud, nonce, None, None, ChainBindingMode::SdHash).await?;
+    let chain = holder.delegate(vec![payload], link_aud.clone(), link_nonce.clone(), None, None, ChainBindingMode::SdHash).await?;
 
-    // The Delegate Holder presents with its own key, the one `delegate_jwk` names.
-    let mut delegate_holder = SDJWTHolder::new(issuer_verifier_2, Some(delegate_signer), chain, SDJWTSerializationFormat::Compact).await?;
-    let presentation = delegate_holder.create_presentation(Map::new(), Some(verifier_nonce.clone()), Some(verifier_aud.clone())).await?;
+    // Delegate Holder: verify the received chain and that it binds its own key.
+    let received = SDJWTVerifier::verify_delegation(signature_verifier(), chain.clone(), Some(link_aud), Some(link_nonce), SDJWTSerializationFormat::Compact, SDJWTVerifierOptions::default()).await?;
+    assert_eq!(received.delegation.unwrap().cnfs.last(), Some(&vec![delegate_jwk]));
 
-    // A Verifier accepts a chain only when it opts in.
+    // Delegate Holder: present the chain, signing with that key.
+    let mut delegate_holder = SDJWTHolder::new(signature_verifier(), Some(delegate_signer), chain, SDJWTSerializationFormat::Compact).await?;
+    let presentation = delegate_holder.create_presentation(Map::new(), Some(nonce.clone()), Some(aud.clone())).await?;
+
+    // Verifier: opt in to delegation, then verify.
     let options = SDJWTVerifierOptions::default().with_delegation(true);
-    let verifier = SDJWTVerifier::new_with_options(signature_verifier, presentation, Some(verifier_aud), Some(verifier_nonce), SDJWTSerializationFormat::Compact, options).await?;
+    let verifier = SDJWTVerifier::new_with_options(signature_verifier(), presentation, Some(aud), Some(nonce), SDJWTSerializationFormat::Compact, options).await?;
     let issuer_claims = verifier.verified_claims;
-    let delegation = verifier.delegation.unwrap();
-    let delegated = &delegation.delegate_payloads[0][0];
-    let presenter_keys = &delegation.cnfs[0];
+    // One entry per link, each with its disclosed alternatives.
+    let delegate_payloads = verifier.delegation.unwrap().delegate_payloads;
+    assert_eq!(delegate_payloads[0][0]["scope"], "read");
     Ok(())
 }
 ```
