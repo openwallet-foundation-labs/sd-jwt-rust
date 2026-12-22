@@ -390,7 +390,7 @@ fn assert_input_error(result: Result<SDJWTVerifier>, needle: &str) {
     }
 }
 
-// ---- Ported end-to-end flows ----
+// ---- End-to-end flows ----
 
 #[pollster::test]
 async fn single_delegation_no_final_kb_round_trips() {
@@ -1498,7 +1498,7 @@ async fn duplicate_digest_across_components_is_rejected() {
     );
 }
 
-// ---- Fix round 1 ----
+// ---- Claims, keys and hashes of a link ----
 
 fn sha256(input: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -2038,7 +2038,7 @@ async fn cnfs_align_with_links() {
     );
 }
 
-// ---- Properties pinned ----
+// ---- Documented behaviour ----
 
 #[pollster::test]
 async fn link_used_as_the_final_kb_jwt_is_rejected() {

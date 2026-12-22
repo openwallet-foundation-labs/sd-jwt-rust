@@ -125,7 +125,7 @@ impl SDJWTIssuer {
 
     /// Creates a new SDJWTIssuer instance.
     ///
-    /// The instance can be used mutliple times to issue SD-JWTs.
+    /// The instance can be used multiple times to issue SD-JWTs.
     ///
     /// # Arguments
     /// * `signer` - Signs the SD-JWT with the Issuer's key.

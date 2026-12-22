@@ -195,7 +195,7 @@ pub(crate) struct LinkAlternatives {
     pub typ: &'static str,
     /// One `{"...": digest}` stub per alternative, in order.
     pub stubs: Vec<Value>,
-    /// Outer and nested Disclosures in wire order.
+    /// Outer and nested Disclosures, in the order they are serialized.
     pub disclosures: Vec<String>,
 }
 
@@ -317,7 +317,7 @@ pub(crate) fn disclosed_alternative_digest(
     })
 }
 
-/// Keep the chosen alternative and its reachable Disclosures in wire order.
+/// Keeps the chosen alternative and the Disclosures it refers to, in their original order.
 pub(crate) fn narrow_to_digest(link: &mut ChainLink, selected: Option<&str>) -> Result<()> {
     let algorithm = component_digest_algorithm(&link.payload)?;
     let alternatives = resolve_link(

@@ -2,10 +2,10 @@
 
 This is the reference implementation of the [IETF SD-JWT specification (RFC 9901)](https://www.rfc-editor.org/rfc/rfc9901.html) written in Rust.
 
-Note: while the project is started as a reference implementation, it is intended to be evolved to a production-ready, high-performance implementations in the long-run.
+Note: while the project is started as a reference implementation, it is intended to evolve into a production-ready, high-performance implementation in the long run.
 
 ## API
-Note: the current version of the crate is 0.0.x, so the API should be considered as experimental.
+Note: the crate is still at version 0.x, so the API should be considered experimental.
 Proposals about API improvements are highly appreciated.
 
 ```rust
@@ -31,7 +31,7 @@ The API is asynchronous, so a signer or signature verifier may wait on a
 remote key service or a JavaScript promise. It needs no particular runtime.
 For a blocking API see [Synchronous API](#synchronous-api).
 
-See `tests/async_api.rs` and `tests/demos.rs` for more details;
+See `tests/async_api.rs` and `tests/demos.rs` for more details.
 
 ### Custom signers and signature verifiers
 
@@ -261,10 +261,10 @@ wasm-pack test --node -- --test wasm
 
 ### Delegate SD-JWT
 
-A Holder can delegate a credential to a Delegate Holder by appending a link,
+A Holder can delegate an SD-JWT to a Delegate Holder by appending a link,
 a JWT signed with the Holder's key that carries one or more Delegate
 Payloads. A Delegate Holder whose payload binds a key (`cnf`) can delegate
-again, so a chain can have several hops; the last Delegate Holder presents
+again, so a chain can have several links; the last Delegate Holder presents
 the chain to a Verifier. This is behind the `delegate` feature and follows
 [draft-ietf-oauth-delegate-sd-jwt-00](https://datatracker.ietf.org/doc/draft-ietf-oauth-delegate-sd-jwt/);
 it will change with the draft.
@@ -273,7 +273,7 @@ it will change with the draft.
 async fn delegate_present_verify() -> Result<()> {
     // The Holder's Key Binding signer signs the link.
     let mut holder = SDJWTHolder::new(issuer_verifier, Some(holder_signer), sd_jwt, SDJWTSerializationFormat::Compact).await?;
-    let payload = json!({"scope": "purchase", "cnf": {"jwk": delegate_jwk}});
+    let payload = json!({"scope": "read", "cnf": {"jwk": delegate_jwk}});
     let chain = holder.delegate(vec![payload], aud, nonce, None, None, ChainBindingMode::SdHash).await?;
 
     // The Delegate Holder presents with its own key, the one `delegate_jwk` names.
@@ -301,7 +301,8 @@ chain, `create_presentation` takes an empty `claims_to_disclose`: the
 Disclosures were chosen when delegating.
 
 **What a Verifier gets.** `SDJWTVerifier::new` and `new_with_options` reject
-a chain unless the options say `with_delegation(true)`. `verified_claims` is always the Issuer's claims.
+a chain unless the options say `with_delegation(true)`. `verified_claims` always
+holds the Issuer's claims.
 What each Delegate Holder was delegated is in `delegation.delegate_payloads`,
 one entry per link, and is never merged into `verified_claims`, because a
 Delegate Payload is written by a Holder, not by the Issuer.
@@ -331,13 +332,12 @@ Use `DelegateDisclosure::from_encoded(outer, nested)` for an existing encoded
 Array Disclosure and its nested Disclosures. Pass one entry per alternative
 to `holder.delegate_with_disclosures(entries, aud, nonce, options)`. The
 Holder preserves the original encodings and checks each alternative's
-references before signing. Selecting an alternative keeps its reachable
-Disclosures in wire order. Omit optional nested Disclosures when preparing
-the entry to withhold them. Verifiers should require all policy-critical claims.
+references before signing. To withhold an optional nested Disclosure, leave it
+out of the entry. Verifiers should require every claim their policy depends on.
 
-`DelegationOptions::default()` inherits the preceding hash algorithm.
-Set `digest_algorithm` to choose a different algorithm for the new link.
-The binding hash still uses the preceding component's algorithm.
+By default a new link uses the digest algorithm of the component before it.
+Set `digest_algorithm` in `DelegationOptions` to choose another. The binding
+hash still uses the preceding component's algorithm.
 
 Choices where the draft is unclear, and limits:
 
@@ -376,7 +376,7 @@ See [Generate tool README](./generate/README.md) document.
 
 ## External Dependencies
 
-Dual license (MIT/Apache 2.0) dependencies: [async-trait](https://crates.io/crates/async-trait), [base64](https://crates.io/crates/base64), [lazy_static](https://crates.io/crates/lazy_static) [log](https://crates.io/crates/log), [serde](https://crates.io/crates/serde), [serde_json](https://crates.io/crates/serde_json), [sha2](https://crates.io/crates/sha2), [rand](https://crates.io/crates/rand), [hmac](https://crates.io/crates/hmac), [thiserror](https://crates.io/crates/thiserror).
+Dual license (MIT/Apache 2.0) dependencies: [async-trait](https://crates.io/crates/async-trait), [base64](https://crates.io/crates/base64), [lazy_static](https://crates.io/crates/lazy_static), [log](https://crates.io/crates/log), [serde](https://crates.io/crates/serde), [serde_json](https://crates.io/crates/serde_json), [sha2](https://crates.io/crates/sha2), [rand](https://crates.io/crates/rand), [hmac](https://crates.io/crates/hmac), [thiserror](https://crates.io/crates/thiserror).
 MIT license dependencies: [jsonwebtoken](https://crates.io/crates/jsonwebtoken), [strum](https://crates.io/crates/strum)
 
 Note: the list of dependencies may be changed in the future.

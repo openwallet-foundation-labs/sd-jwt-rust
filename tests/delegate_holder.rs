@@ -527,7 +527,7 @@ async fn delegate_needs_a_key_binding_signer() {
 
 #[pollster::test]
 async fn delegate_stops_at_the_depth_limit() {
-    // Each hop is signed by the key the previous component bound; the keys alternate.
+    // Each link is signed by the key the previous component bound; the keys alternate.
     let keys = [
         (HOLDER_KEY, holder_jwk()),
         (ISSUER_KEY_2, jwk_of(ISSUER_PUBLIC_KEY_2)),

@@ -575,7 +575,7 @@ impl SDJWTHolder {
     ///   or `...`, or disagree on having `cnf`
     /// * `InvalidInput` - If there is no Key Binding signer, `aud` or `nonce` is empty, the
     ///   serialization is not compact, the preceding component binds no key, the selected
-    ///   alternative is missing, or the Disclosure arguments do not fit the hop
+    ///   alternative is missing, or the Disclosure arguments do not fit this delegation
     /// * `ChainDepthLimitExceeded` - If the chain already has [`MAX_DELEGATION_DEPTH`] links
     pub async fn delegate(
         &mut self,

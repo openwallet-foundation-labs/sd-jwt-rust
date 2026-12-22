@@ -81,9 +81,9 @@ pub(super) fn decode(raw: &str) -> Result<Value> {
 /// Options for a new delegation link.
 #[derive(Default)]
 pub struct DelegationOptions {
-    /// Issuer claims for the first hop.
+    /// First delegation only: which Issuer claims to disclose.
     pub claims_to_disclose: Option<Map<String, Value>>,
-    /// Disclosures to omit when delegating again.
+    /// Re-delegation only: Disclosures to remove from the chain.
     pub drop_disclosures: Option<HashSet<String>>,
     pub binding_mode: ChainBindingMode,
     /// Defaults to the preceding component's algorithm.
