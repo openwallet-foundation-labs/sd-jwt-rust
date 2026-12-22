@@ -2875,7 +2875,7 @@ async fn chain_ending_in_a_jwt_that_is_not_a_kb_jwt_is_rejected() {
     let chain = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
     let presentation = present(chain, ISSUER_KEY_2, 0).await;
     let (body, kb_jwt) = presentation.rsplit_once('~').unwrap();
-    // Control: a well-formed KB-JWT nobody asked for is not verified.
+    // Control: a well-formed KB-JWT is not verified unless one is expected.
     verify(presentation.clone()).await.unwrap();
     let retyped = resign(kb_jwt, ISSUER_KEY_2, |header, _| {
         header.insert("typ".to_owned(), json!("JWT"));
