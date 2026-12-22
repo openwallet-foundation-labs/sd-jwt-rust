@@ -165,7 +165,7 @@ pub enum TransactionHashing {
     OpenId4Vp,
 }
 
-/// All transactions the wallet assigned to a single DCQL credential query.
+/// The transactions for one OpenID4VP credential query.
 #[derive(Clone)]
 pub struct DelegateTransactionRequest {
     pub credential_id: String,
@@ -243,7 +243,7 @@ impl DelegateTransactionRequest {
         choice: Option<Algorithm>,
     ) -> Result<(Algorithm, LinkAlternatives, Map<String, Value>)> {
         let mut result = Err(invalid("no common hash algorithm"));
-        // A nested digest may constrain the link to one of several offers.
+        // Nested digests may match only one of the allowed algorithms.
         for alg in [Algorithm::Sha256, Algorithm::Sha384, Algorithm::Sha512] {
             if choice.is_some_and(|selected| selected != alg) || !self.allowed(alg) {
                 continue;

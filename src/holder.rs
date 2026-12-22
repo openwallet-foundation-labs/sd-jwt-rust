@@ -628,7 +628,7 @@ impl SDJWTHolder {
         .await
     }
 
-    /// Sign the delegation transactions approved for one credential.
+    /// Appends a link that signs the delegation transactions in `request`.
     #[cfg(feature = "delegate-transaction-data")]
     pub async fn delegate_from_transaction_data(
         &mut self,
