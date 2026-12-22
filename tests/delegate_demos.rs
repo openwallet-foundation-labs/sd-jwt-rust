@@ -2764,3 +2764,108 @@ async fn request_shows_the_payloads_that_are_signed(
     request.transactions[0] = make(DelegateDisclosure::from_encoded(outer, vec![address]).unwrap());
     assert!(request.delegate_payloads().is_err());
 }
+
+/// A terminal chain on an Issuer JWT with `extra` claims, followed by `disclosures`.
+fn chain_on_issuer_claims(extra: Value, disclosures: &[String]) -> String {
+    let mut claims = as_map(json!({
+        "iss": "https://issuer.example.com",
+        "cnf": {"jwk": holder_jwk()}
+    }));
+    claims.extend(as_map(extra));
+    let mut issued = sign_jws(
+        &as_map(json!({"alg": "ES256"})),
+        &claims,
+        ISSUER_KEY,
+        Algorithm::ES256,
+    );
+    for disclosure in disclosures {
+        issued = format!("{issued}~{disclosure}");
+    }
+    hand_built_terminal_chain(&format!("{issued}~"))
+}
+
+fn encode_disclosure(content: Value) -> String {
+    b64(content.to_string().as_bytes())
+}
+
+#[rstest]
+#[case::expired(json!(["s", "exp", 1000]))]
+#[case::not_yet_valid(json!(["s", "nbf", 4102444800u64]))]
+#[case::numeric_salt(json!([5, "name", "a"]))]
+#[case::nested_sd_alg(json!(["s", "address", {"_sd_alg": "sha-256"}]))]
+#[case::malformed_sd(json!(["s", "address", {"_sd": false}]))]
+#[pollster::test]
+async fn chain_with_an_invalid_issuer_disclosure_is_rejected(#[case] content: Value) {
+    let chain = |content: Value| {
+        let disclosure = encode_disclosure(content);
+        chain_on_issuer_claims(json!({"_sd": [sha256(&disclosure)]}), &[disclosure])
+    };
+    assert!(verify(chain(content.clone())).await.is_err());
+    assert!(verify_delegation(chain(content), None, None).await.is_err());
+
+    // Control: a valid Disclosure in the same place verifies.
+    let verified = verify(chain(json!(["s", "exp", now() + 3600])))
+        .await
+        .unwrap();
+    assert!(verified.verified_claims["exp"].is_number());
+}
+
+#[pollster::test]
+async fn required_claims_are_the_issuers_in_a_chain() {
+    let verify_requiring = |chain: String, claim: &'static str| async move {
+        SDJWTVerifier::new_with_options(
+            issuer_verifier(),
+            chain,
+            None,
+            None,
+            COMPACT,
+            accepting_delegation().with_required_claims(&[claim]),
+        )
+        .await
+    };
+    let chain = chain_on_issuer_claims(json!({"vct": "car"}), &[]);
+    verify_requiring(chain.clone(), "vct").await.unwrap();
+    // `scope` is only in the Delegate Payload.
+    assert_input_error(verify_requiring(chain, "scope").await, "`scope`");
+}
+
+#[pollster::test]
+async fn final_kb_jwt_with_an_aud_array_is_rejected() {
+    let chain = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
+    let presentation = present(chain, ISSUER_KEY_2, 0).await;
+    let (body, kb_jwt) = presentation.rsplit_once('~').unwrap();
+    let with_aud = |aud: Value| {
+        let kb_jwt = resign(kb_jwt, ISSUER_KEY_2, |_, claims| {
+            claims.insert("aud".to_owned(), aud);
+        });
+        format!("{body}~{kb_jwt}")
+    };
+    verify_kb(with_aud(json!(AUD))).await.unwrap();
+    assert_input_error(verify_kb(with_aud(json!([AUD]))).await, "audience");
+}
+
+/// A terminal chain whose Delegate Payload nests `count` Disclosures, each 60 arrays deep.
+async fn deeply_nested_chain(count: usize) -> String {
+    let nest = |inner: Value| (0..60).fold(inner, |value, _| json!([value]));
+    let mut disclosures = Vec::new();
+    let mut value = nest(json!("end"));
+    for _ in 0..count {
+        let disclosure = encode_disclosure(json!(["s", value]));
+        value = nest(json!([{"...": sha256(&disclosure)}]));
+        disclosures.push(disclosure);
+    }
+    let issued = issue(SDJWTDigestAlgorithm::Sha256).await;
+    let link = sign_jws(
+        &link_header("kb+sd-jwt"),
+        &link_claims(json!([{"deep": value}]), "sha-256", sha256(&issued)),
+        HOLDER_KEY,
+        Algorithm::ES256,
+    );
+    format!("{issued}~{link}~{}~", disclosures.join("~"))
+}
+
+#[pollster::test]
+async fn delegate_payload_nesting_is_limited_across_disclosures() {
+    verify(deeply_nested_chain(1).await).await.unwrap();
+    assert_invalid_disclosure(verify(deeply_nested_chain(2).await).await);
+}

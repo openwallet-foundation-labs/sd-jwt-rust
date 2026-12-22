@@ -358,6 +358,8 @@ out of the entry. Top-level `iss`, `aud`, `exp`, `nbf` and `cnf`
 must be in plaintext in the payload: the Holder refuses to sign an alternative
 that makes one of them selectively disclosable (RFC 9901 §9.7). Other
 implementations may not, so Verifiers should require every claim their policy depends on.
+`SDJWTVerifierOptions::with_required_claims` covers only the Issuer's claims; check
+`delegation.delegate_payloads` for the others.
 
 By default a new link uses the digest algorithm of the component before it.
 Set `digest_algorithm` in `DelegationOptions` to choose another. The binding
