@@ -146,7 +146,7 @@ pub struct SDJWTVerifiedDelegation {
     pub delegate_payloads: Vec<Vec<Map<String, Value>>>,
     /// One entry per link, aligned with `delegate_payloads`: the key(s) its resolved alternative(s) bind, empty for a link of `typ` `kb+sd-jwt`, even if it has `cnf`.
     pub cnfs: Vec<Vec<Jwk>>,
-    /// One entry per link, aligned with `delegate_payloads`: the verified payload of the link's JWT; `aud` and `nonce` are not compared, except the last link's in `verify_delegation`.
+    /// One entry per link, aligned with `delegate_payloads`: the verified payload of the link's JWT; `aud` and `nonce` are compared only for the last link of a received chain, and only if expected values were given.
     pub link_claims: Vec<Map<String, Value>>,
 }
 

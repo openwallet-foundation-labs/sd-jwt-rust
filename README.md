@@ -210,7 +210,7 @@ received delegation chain, `chain link {n}`, counted from 0:
 | `MissingRequiredClaim(claim)` | A claim named in `with_required_claims` is absent, or its Disclosure was withheld |
 | `MissingKeyBinding` | Key Binding is expected, but the presentation has no KB-JWT |
 | `KeyBindingNotFresh(reason)` | `iat` of the KB-JWT is outside the accepted window |
-| `SignatureVerificationFailed` | The signature of the Issuer-signed JWT or the KB-JWT does not verify; a custom signature verifier should return it too |
+| `SignatureVerificationFailed` | The signature of the Issuer-signed JWT or the KB-JWT does not verify; a custom signature verifier should return it too. Several failing Issuer signatures under `SDJWTSignaturePolicy::Any` give one `InvalidInput`, see [Multiple Issuer signatures](#multiple-issuer-signatures) |
 
 Other failures are `InvalidInput` or a more specific variant, and the links of a
 delegation chain have their own `Chain...` variants, such as `ChainExpired`.
@@ -379,10 +379,11 @@ Delegate Payload is written by a Holder, not by the Issuer.
 the key(s) that link binds, empty for a last link of type `kb+sd-jwt`.
 `delegation.link_claims`, aligned in the same way, has the link's own claims,
 such as `aud`, `nonce` and `iat`. The `delegate_payload` in it holds digests, not
-payloads, unless the link carries its single payload inline. The library
-compares a link's `aud` and `nonce` only for the last link, in
-`verify_delegation` and `verify_delegation_from_transaction_data`; compare the
-others yourself.
+payloads, unless the link carries its single payload inline.
+The library compares only the last link's `aud` and `nonce`, and only in
+`verify_delegation`, when the expected values are given, and in
+`verify_delegation_from_transaction_data`. `new` and `new_with_options` compare
+no link's; do that yourself.
 The final KB-JWT is verified only when `expected_aud` and `expected_nonce` are
 given; without them it must only be well-formed. Its claims are in
 `key_binding_claims`, not in `link_claims`.
