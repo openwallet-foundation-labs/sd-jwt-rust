@@ -219,7 +219,7 @@ impl SDJWTHolder {
         let processed = processed.as_object().ok_or_else(|| {
             Error::InvalidState("processed payload is not a JSON object".to_string())
         })?;
-        SDJWTCommon::check_validity_period(processed)?;
+        SDJWTCommon::check_validity_period(processed, "Issuer-signed JWT")?;
 
         Ok(())
     }

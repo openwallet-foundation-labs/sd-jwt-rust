@@ -568,7 +568,7 @@ impl SDJWTVerifier {
         let claims = self.verified_claims.as_object().ok_or_else(|| {
             Error::InvalidState("processed payload is not a JSON object".to_string())
         })?;
-        SDJWTCommon::check_validity_period(claims)?;
+        SDJWTCommon::check_validity_period(claims, "Issuer-signed JWT")?;
         if let Some(missing) = required_claims
             .iter()
             .find(|claim| !claims.contains_key(claim.as_str()))
@@ -662,7 +662,7 @@ impl SDJWTVerifier {
             self.signature_verifier.as_ref(),
         )
         .await?;
-        SDJWTCommon::check_validity_period(&claims)?;
+        SDJWTCommon::check_validity_period(&claims, "KB-JWT")?;
         if claims.get("nonce") != Some(&Value::String(expected_nonce)) {
             return Err(Error::InvalidNonce("KB-JWT".to_string()));
         }
@@ -2684,7 +2684,11 @@ mod tests {
         // RFC 9901 §7.1 step 6: validity is checked on the processed payload.
         let sd_jwt = sd_jwt_with_disclosed_claims(&[("exp", json!(1683000300))], &[0]);
         let result = verify_compact(sd_jwt, Default::default()).await;
-        assert!(matches!(result, Err(Error::Expired)), "{:?}", result.err());
+        assert!(
+            matches!(&result, Err(Error::Expired(c)) if c == "Issuer-signed JWT"),
+            "{:?}",
+            result.err()
+        );
     }
 
     #[pollster::test]
@@ -2692,7 +2696,7 @@ mod tests {
         let sd_jwt = sd_jwt_with_disclosed_claims(&[("nbf", json!(9999999999u64))], &[0]);
         let result = verify_compact(sd_jwt, Default::default()).await;
         assert!(
-            matches!(result, Err(Error::NotYetValid)),
+            matches!(&result, Err(Error::NotYetValid(c)) if c == "Issuer-signed JWT"),
             "{:?}",
             result.err()
         );

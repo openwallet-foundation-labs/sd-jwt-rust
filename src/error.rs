@@ -47,11 +47,11 @@ pub enum Error {
     #[error("key not found: {0}")]
     KeyNotFound(String),
 
-    #[error("JWT is expired (`exp` is in the past)")]
-    Expired,
+    #[error("{0} is expired (`exp` is in the past)")]
+    Expired(String),
 
-    #[error("JWT is not yet valid (`nbf` is in the future)")]
-    NotYetValid,
+    #[error("{0} is not yet valid (`nbf` is in the future)")]
+    NotYetValid(String),
 
     #[error("Invalid audience in {0}")]
     InvalidAudience(String),

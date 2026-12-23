@@ -674,10 +674,16 @@ fn expired_and_not_yet_valid_have_their_own_errors() {
     };
 
     let expired = error_for(json!({"iss": "https://issuer.example.com", "exp": 1}));
-    assert!(matches!(expired, Error::Expired), "{expired:?}");
+    assert!(
+        matches!(&expired, Error::Expired(c) if c == "Issuer-signed JWT"),
+        "{expired:?}"
+    );
     // 2100-01-01.
     let early = error_for(json!({"iss": "https://issuer.example.com", "nbf": 4102444800u64}));
-    assert!(matches!(early, Error::NotYetValid), "{early:?}");
+    assert!(
+        matches!(&early, Error::NotYetValid(c) if c == "Issuer-signed JWT"),
+        "{early:?}"
+    );
 }
 
 #[test]

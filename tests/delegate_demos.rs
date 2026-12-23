@@ -1913,7 +1913,11 @@ async fn expired_issuer_jwt_with_valid_links_is_rejected() {
     )
     .await;
     let result = verify(hand_built_terminal_chain(&expired)).await;
-    assert!(matches!(result, Err(Error::Expired)), "{:?}", result.err());
+    assert!(
+        matches!(&result, Err(Error::Expired(c)) if c == "Issuer-signed JWT"),
+        "{:?}",
+        result.err()
+    );
     let valid = issue_claims(
         SDJWTDigestAlgorithm::Sha256,
         claims(now() + 3600),
@@ -3073,7 +3077,11 @@ async fn expired_final_kb_jwt_is_reported_as_expired() {
     };
     verify_kb(with_exp(now() + 3600)).await.unwrap();
     let result = verify_kb(with_exp(1)).await;
-    assert!(matches!(result, Err(Error::Expired)), "{:?}", result.err());
+    assert!(
+        matches!(&result, Err(Error::Expired(c)) if c == "KB-JWT"),
+        "{:?}",
+        result.err()
+    );
 }
 
 /// `chain` presented by the Delegate Holder of `ISSUER_KEY_2` with extra claims in the final KB-JWT.

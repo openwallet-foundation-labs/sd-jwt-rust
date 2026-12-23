@@ -485,7 +485,7 @@ impl SDJWTCommon {
         let claims = jwt_payload_decode(&payload)?;
         // A present `aud` in the Issuer-signed JWT is deliberately not checked
         // here: `expected_aud` applies to the Key Binding JWT.
-        Self::check_validity_period(&claims)?;
+        Self::check_validity_period(&claims, "Issuer-signed JWT")?;
         Ok(claims)
     }
 
@@ -531,19 +531,19 @@ impl SDJWTCommon {
         )))
     }
 
-    fn check_validity_period(payload: &Map<String, Value>) -> Result<()> {
+    fn check_validity_period(payload: &Map<String, Value>, component: &str) -> Result<()> {
         // `exp`/`nbf` are optional and checked only when present. NumericDate
         // may be fractional, so parse as f64; a present-but-non-numeric value
         // fails closed instead of being skipped.
         let now = now_seconds()?;
         if let Some(exp) = numeric_date(payload, "exp")? {
             if exp < now.saturating_sub(CLOCK_SKEW_LEEWAY_SECONDS) as f64 {
-                return Err(Error::Expired);
+                return Err(Error::Expired(component.to_owned()));
             }
         }
         if let Some(nbf) = numeric_date(payload, "nbf")? {
             if nbf > now.saturating_add(CLOCK_SKEW_LEEWAY_SECONDS) as f64 {
-                return Err(Error::NotYetValid);
+                return Err(Error::NotYetValid(component.to_owned()));
             }
         }
         Ok(())
@@ -930,7 +930,7 @@ mod tests {
     fn check_validity_period_rejects_expired_fractional_exp() {
         // A fractional NumericDate in the past must be rejected, not skipped.
         let payload = json!({ "exp": 1000.5 }).as_object().unwrap().clone();
-        let err = SDJWTCommon::check_validity_period(&payload).unwrap_err();
+        let err = SDJWTCommon::check_validity_period(&payload, "KB-JWT").unwrap_err();
         assert!(format!("{err}").contains("expired"), "got: {err}");
     }
 
@@ -938,7 +938,7 @@ mod tests {
     fn check_validity_period_rejects_non_numeric_exp() {
         // A present-but-non-numeric `exp` fails closed instead of being ignored.
         let payload = json!({ "exp": "1883000000" }).as_object().unwrap().clone();
-        let err = SDJWTCommon::check_validity_period(&payload).unwrap_err();
+        let err = SDJWTCommon::check_validity_period(&payload, "KB-JWT").unwrap_err();
         assert!(format!("{err}").contains("NumericDate"), "got: {err}");
     }
 
@@ -948,20 +948,22 @@ mod tests {
             .as_object()
             .unwrap()
             .clone();
-        let err = SDJWTCommon::check_validity_period(&payload).unwrap_err();
+        let err = SDJWTCommon::check_validity_period(&payload, "KB-JWT").unwrap_err();
         assert!(format!("{err}").contains("not yet valid"), "got: {err}");
     }
 
     #[test]
     fn check_validity_period_accepts_absent_and_valid() {
-        assert!(
-            SDJWTCommon::check_validity_period(&json!({}).as_object().unwrap().clone()).is_ok()
-        );
+        assert!(SDJWTCommon::check_validity_period(
+            &json!({}).as_object().unwrap().clone(),
+            "KB-JWT"
+        )
+        .is_ok());
         let payload = json!({ "exp": 9999999999_u64, "nbf": 1_u64 })
             .as_object()
             .unwrap()
             .clone();
-        assert!(SDJWTCommon::check_validity_period(&payload).is_ok());
+        assert!(SDJWTCommon::check_validity_period(&payload, "KB-JWT").is_ok());
     }
 
     #[test]
