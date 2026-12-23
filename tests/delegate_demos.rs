@@ -2158,6 +2158,32 @@ async fn cnfs_align_with_links() {
     );
 }
 
+#[pollster::test]
+async fn verifier_returns_the_claims_of_every_link() {
+    let hop1 = first_hop(vec![bound_payload("d")], ChainBindingMode::SdHash).await;
+    let hop2 = next_hop(
+        hop1,
+        ISSUER_KEY_2,
+        0,
+        vec![terminal_payload("e")],
+        ChainBindingMode::SdHash,
+    )
+    .await;
+    let link_claims = verify(hop2.clone())
+        .await
+        .unwrap()
+        .delegation
+        .unwrap()
+        .link_claims;
+    assert_eq!(link_claims.len(), 2);
+    assert_eq!(link_claims[0]["aud"], LINK_AUD);
+    assert_eq!(link_claims[0]["nonce"], LINK_NONCE);
+    assert!(link_claims.iter().all(|claims| claims["iat"].is_number()));
+    // Each entry is the whole payload of that link's JWT.
+    assert_eq!(link_claims[0], payload(&link_jwt(&hop2, 0)));
+    assert_eq!(link_claims[1], payload(&link_jwt(&hop2, 1)));
+}
+
 // ---- Documented behaviour ----
 
 #[pollster::test]
@@ -2616,7 +2642,16 @@ async fn delegation_transaction_round_trip() {
             SDJWTVerifierOptions::default(),
         )
     };
-    verify(&request).await.unwrap();
+    let link_claims = verify(&request)
+        .await
+        .unwrap()
+        .delegation
+        .unwrap()
+        .link_claims;
+    assert_eq!(
+        link_claims[0]["transaction_data_hashes"],
+        json!([sha384(&encoded)])
+    );
     let mut other = request.clone();
     other.transactions[0] = request.transactions[0].transaction().encode().unwrap();
     assert!(verify(&other).await.is_err());

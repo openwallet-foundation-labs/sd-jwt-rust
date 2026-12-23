@@ -356,9 +356,13 @@ What each Delegate Holder was delegated is in `delegation.delegate_payloads`,
 one entry per link, and is never merged into `verified_claims`, because a
 Delegate Payload is written by a Holder, not by the Issuer.
 `delegation.cnfs` has one entry per link, aligned with `delegate_payloads`:
-the key(s) that link binds, empty for a last link of type `kb+sd-jwt`. The
-final KB-JWT is verified only when `expected_aud` and `expected_nonce` are
-given; without them it must only be well-formed.
+the key(s) that link binds, empty for a last link of type `kb+sd-jwt`.
+`delegation.link_claims`, aligned in the same way, has the link's own claims,
+such as `aud`, `nonce` and `iat`. The `delegate_payload` in it holds digests, not
+payloads, unless the link carries its single payload inline.
+The final KB-JWT is verified only when `expected_aud` and `expected_nonce` are
+given; without them it must only be well-formed. Its claims are in
+`key_binding_claims`, not in `link_claims`.
 
 **Security notes.**
 

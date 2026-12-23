@@ -146,6 +146,8 @@ pub struct SDJWTVerifiedDelegation {
     pub delegate_payloads: Vec<Vec<Map<String, Value>>>,
     /// One entry per link, aligned with `delegate_payloads`: the key(s) its resolved alternative(s) bind, empty for a link of `typ` `kb+sd-jwt`, even if it has `cnf`.
     pub cnfs: Vec<Vec<Jwk>>,
+    /// One entry per link, aligned with `delegate_payloads`: the verified payload of the link's JWT.
+    pub link_claims: Vec<Map<String, Value>>,
 }
 
 pub struct SDJWTVerifier {
@@ -443,7 +445,6 @@ impl SDJWTVerifier {
                 .unwrap_or_default(),
         };
         let mut delegation = SDJWTVerifiedDelegation::default();
-        let mut last_claims = Map::new();
         for (n, link) in chain.links.iter().enumerate() {
             let terminal_allowed = n + 1 == chain.links.len() && chain.trailing_kb_jwt.is_none();
             let (header, claims) = self
@@ -469,23 +470,24 @@ impl SDJWTVerifier {
             delegation.delegate_payloads.push(alternatives);
             let (jwks, key_jsons): (Vec<Jwk>, Vec<String>) = keys.into_iter().unzip();
             delegation.cnfs.push(jwks);
+            delegation.link_claims.push(claims);
             preceding = PrecedingComponent {
                 jwt: &link.jwt,
                 disclosures: &link.disclosures,
                 algorithm,
                 keys: key_jsons,
             };
-            last_claims = claims;
         }
 
         if let Some((expected_aud, expected_nonce)) = key_binding {
             if open {
                 // A received chain is addressed to its Delegate Holder by the last link.
                 let last_link = || format!("chain link {}", chain.links.len() - 1);
-                if last_claims.get("nonce") != Some(&Value::String(expected_nonce)) {
+                let last_claim = |name| delegation.link_claims.last().and_then(|c| c.get(name));
+                if last_claim("nonce") != Some(&Value::String(expected_nonce)) {
                     return Err(Error::InvalidNonce(last_link()));
                 }
-                if last_claims.get("aud") != Some(&Value::String(expected_aud)) {
+                if last_claim("aud") != Some(&Value::String(expected_aud)) {
                     return Err(Error::InvalidAudience(last_link()));
                 }
             } else {
