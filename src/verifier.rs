@@ -577,6 +577,11 @@ impl SDJWTVerifier {
         expected_nonce: String,
         kb_iat_window: &KbJwtIatWindow,
     ) -> Result<()> {
+        let key_binding_jwt = self
+            .sd_jwt_engine
+            .unverified_input_key_binding_jwt
+            .as_ref()
+            .ok_or(Error::MissingKeyBinding)?;
         let holder_public_key_payload_jwk = match &self.holder_public_key_payload {
             None => {
                 return Err(Error::KeyNotFound(
@@ -593,11 +598,6 @@ impl SDJWTVerifier {
         };
         let jwk_json = serde_json::to_string(&holder_public_key_payload_jwk)
             .map_err(|e| Error::DeserializationError(e.to_string()))?;
-        let key_binding_jwt = self
-            .sd_jwt_engine
-            .unverified_input_key_binding_jwt
-            .as_ref()
-            .ok_or(Error::MissingKeyBinding)?;
         let sd_hash = self.key_binding_digest_hash()?;
         self.check_key_binding_jwt(KeyBindingCheck {
             key_binding_jwt,

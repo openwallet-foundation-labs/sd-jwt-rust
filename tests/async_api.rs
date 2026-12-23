@@ -560,6 +560,42 @@ fn missing_kb_jwt_has_its_own_error() {
     assert!(matches!(error, Error::MissingKeyBinding), "{error:?}");
 }
 
+/// The error when Key Binding is expected of an SD-JWT that binds no Holder key.
+fn error_without_holder_key(key_binding: bool) -> Error {
+    block_on(async {
+        let sd_jwt = SDJWTIssuer::new(Box::new(builtin_signer(ISSUER_KEY, Some(K1))))
+            .issue_sd_jwt(
+                claims(),
+                ClaimsForSelectiveDisclosureStrategy::TopLevel,
+                None,
+                false,
+                COMPACT,
+            )
+            .await
+            .unwrap();
+        let presentation = present(sd_jwt, &[K1], COMPACT, key_binding).await.unwrap();
+        // With Key Binding, a KB-JWT follows the last `~`.
+        assert_eq!(!presentation.ends_with('~'), key_binding);
+        let verifier = Box::new(builtin_verifier(&[K1]));
+        verify(verifier, presentation, COMPACT, Default::default()).await
+    })
+    .unwrap_err()
+}
+
+#[test]
+fn missing_kb_jwt_is_reported_before_a_missing_holder_key() {
+    let error = error_without_holder_key(false);
+
+    assert!(matches!(error, Error::MissingKeyBinding), "{error:?}");
+}
+
+#[test]
+fn kb_jwt_without_a_holder_key_is_key_not_found() {
+    let error = error_without_holder_key(true);
+
+    assert!(matches!(error, Error::KeyNotFound(_)), "{error:?}");
+}
+
 #[test]
 fn stale_kb_jwt_has_its_own_error() {
     let presentation = presented_by_k1(COMPACT);
