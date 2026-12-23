@@ -158,6 +158,8 @@ pub struct SDJWTVerifier {
     /// The verified chain when the input was a Delegate SD-JWT, `None` otherwise.
     #[cfg(feature = "delegate")]
     pub delegation: Option<SDJWTVerifiedDelegation>,
+    /// Every claim of the verified Key Binding JWT, `None` if none was verified.
+    pub key_binding_claims: Option<Map<String, Value>>,
 
     signature_verifier: Box<dyn SDJWTSignatureVerifier>,
 }
@@ -392,6 +394,7 @@ impl SDJWTVerifier {
             verified_claims: Value::Null,
             #[cfg(feature = "delegate")]
             delegation: None,
+            key_binding_claims: None,
         };
         verifier.sd_jwt_engine.parse_sd_jwt(input)?;
         Ok(verifier)
@@ -500,16 +503,18 @@ impl SDJWTVerifier {
                     preceding.disclosures,
                     preceding.algorithm,
                 );
-                self.check_key_binding_jwt(KeyBindingCheck {
-                    key_binding_jwt,
-                    jwk_json: jwk_json.clone(),
-                    sd_hash,
-                    expected_aud,
-                    expected_nonce,
-                    kb_iat_window: &options.kb_iat_window,
-                    header_key_hints: false,
-                })
-                .await?;
+                let kb_claims = self
+                    .check_key_binding_jwt(KeyBindingCheck {
+                        key_binding_jwt,
+                        jwk_json: jwk_json.clone(),
+                        sd_hash,
+                        expected_aud,
+                        expected_nonce,
+                        kb_iat_window: &options.kb_iat_window,
+                        header_key_hints: false,
+                    })
+                    .await?;
+                self.key_binding_claims = Some(kb_claims);
             }
         } else if let Some(kb_jwt) = &chain.trailing_kb_jwt {
             check_key_binding_jwt_form(kb_jwt)?;
@@ -572,7 +577,7 @@ impl SDJWTVerifier {
     }
 
     async fn verify_key_binding_jwt(
-        &self,
+        &mut self,
         expected_aud: String,
         expected_nonce: String,
         kb_iat_window: &KbJwtIatWindow,
@@ -599,20 +604,26 @@ impl SDJWTVerifier {
         let jwk_json = serde_json::to_string(&holder_public_key_payload_jwk)
             .map_err(|e| Error::DeserializationError(e.to_string()))?;
         let sd_hash = self.key_binding_digest_hash()?;
-        self.check_key_binding_jwt(KeyBindingCheck {
-            key_binding_jwt,
-            jwk_json,
-            sd_hash,
-            expected_aud,
-            expected_nonce,
-            kb_iat_window,
-            header_key_hints: true,
-        })
-        .await
+        let kb_claims = self
+            .check_key_binding_jwt(KeyBindingCheck {
+                key_binding_jwt,
+                jwk_json,
+                sd_hash,
+                expected_aud,
+                expected_nonce,
+                kb_iat_window,
+                header_key_hints: true,
+            })
+            .await?;
+        self.key_binding_claims = Some(kb_claims);
+        Ok(())
     }
 
-    /// Checks a Key Binding JWT as `check` describes.
-    async fn check_key_binding_jwt(&self, check: KeyBindingCheck<'_>) -> Result<()> {
+    /// Checks a Key Binding JWT as `check` describes and returns its claims.
+    async fn check_key_binding_jwt(
+        &self,
+        check: KeyBindingCheck<'_>,
+    ) -> Result<Map<String, Value>> {
         let KeyBindingCheck {
             key_binding_jwt,
             jwk_json,
@@ -667,7 +678,7 @@ impl SDJWTVerifier {
             return Err(Error::InvalidInput("Invalid digest in KB-JWT".to_string()));
         }
 
-        Ok(())
+        Ok(claims)
     }
 
     fn key_binding_digest_hash(&self) -> Result<String> {

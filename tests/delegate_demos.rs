@@ -3041,6 +3041,50 @@ async fn expired_final_kb_jwt_is_reported_as_expired() {
     assert!(matches!(result, Err(Error::Expired)), "{:?}", result.err());
 }
 
+/// `chain` presented by the Delegate Holder of `ISSUER_KEY_2` with extra claims in the final KB-JWT.
+async fn present_with_extra_kb_claims(chain: String) -> Result<String> {
+    let extra =
+        json!({"transaction_data_hashes": ["fk3"], "transaction_data_hashes_alg": "sha-256"});
+    holder(chain, Some(ISSUER_KEY_2))
+        .await
+        .create_presentation_with_kb_claims(
+            Map::new(),
+            NONCE.to_owned(),
+            AUD.to_owned(),
+            as_map(extra),
+        )
+        .await
+}
+
+#[pollster::test]
+async fn extra_kb_claims_on_a_chain_arrive_verified() {
+    let chain = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
+    let presentation = present_with_extra_kb_claims(chain).await.unwrap();
+
+    let claims = verify_kb(presentation)
+        .await
+        .unwrap()
+        .key_binding_claims
+        .unwrap();
+
+    assert_eq!(claims["transaction_data_hashes"], json!(["fk3"]));
+    assert_eq!(claims["transaction_data_hashes_alg"], "sha-256");
+    assert_eq!(claims["aud"], AUD);
+    assert_eq!(claims["nonce"], NONCE);
+}
+
+#[pollster::test]
+async fn extra_kb_claims_need_a_bound_key() {
+    let chain = first_hop(vec![terminal_payload("a")], ChainBindingMode::SdHash).await;
+
+    let result = present_with_extra_kb_claims(chain).await;
+
+    assert!(
+        matches!(&result, Err(Error::InvalidInput(m)) if m.contains("binds no key")),
+        "{result:?}"
+    );
+}
+
 /// A terminal chain whose Delegate Payload nests `count` Disclosures, each 60 arrays deep.
 async fn deeply_nested_chain(count: usize) -> String {
     let nest = |inner: Value| (0..60).fold(inner, |value, _| json!([value]));

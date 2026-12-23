@@ -30,6 +30,9 @@ use crate::{
 /// carries it, skip it otherwise.
 const OPTIONAL_CLAIM_MARKER: &str = "optional";
 
+/// The Key Binding JWT claims the library sets itself (RFC 9901 §4.3).
+const RESERVED_KB_CLAIMS: [&str; 4] = ["iat", "aud", "nonce", KB_DIGEST_KEY];
+
 /// Whether an entry of an array in `claims_to_disclose` asks for the array
 /// element at its position: `true`, or the optional marker (an element at a
 /// position that exists is always there to disclose).
@@ -241,12 +244,56 @@ impl SDJWTHolder {
         nonce: Option<String>,
         aud: Option<String>,
     ) -> Result<String> {
+        self.present(claims_to_disclose, nonce, aud, Map::new())
+            .await
+    }
+
+    /// Like [`SDJWTHolder::create_presentation`], with extra claims in the Key Binding JWT.
+    ///
+    /// # Arguments
+    /// * `claims_to_disclose` - Claims to disclose, as in [`SDJWTHolder::create_presentation`]
+    /// * `nonce` - Nonce to be used in the key-binding JWT
+    /// * `aud` - Audience to be used in the key-binding JWT
+    /// * `kb_claims` - Claims to add to the key-binding JWT, for example OpenID4VP `transaction_data_hashes`
+    ///
+    /// # Returns
+    /// * `String` - Presentation, as from [`SDJWTHolder::create_presentation`]
+    ///
+    /// # Errors
+    /// * `InvalidInput` - If `kb_claims` has `iat`, `aud`, `nonce` or `sd_hash`, which the library sets
+    pub async fn create_presentation_with_kb_claims(
+        &mut self,
+        claims_to_disclose: Map<String, Value>,
+        nonce: String,
+        aud: String,
+        kb_claims: Map<String, Value>,
+    ) -> Result<String> {
+        if let Some(name) = RESERVED_KB_CLAIMS
+            .iter()
+            .find(|name| kb_claims.contains_key(**name))
+        {
+            return Err(Error::InvalidInput(format!(
+                "`{name}` cannot be an extra claim of the Key Binding JWT: the library sets it"
+            )));
+        }
+        self.present(claims_to_disclose, Some(nonce), Some(aud), kb_claims)
+            .await
+    }
+
+    /// Creates a presentation; `kb_claims` are added to its Key Binding JWT.
+    async fn present(
+        &mut self,
+        claims_to_disclose: Map<String, Value>,
+        nonce: Option<String>,
+        aud: Option<String>,
+        kb_claims: Map<String, Value>,
+    ) -> Result<String> {
         if nonce.is_some() != aud.is_some() {
             return Err(Error::InvalidInput(
                 "Inconsistency in parameters to determine JWT KB by holder".to_string(),
             ));
         }
-        self.key_binding_jwt_payload = Default::default();
+        self.key_binding_jwt_payload = kb_claims.into_iter().collect();
         self.serialized_key_binding_jwt = Default::default();
         #[cfg(feature = "delegate")]
         if self.sd_jwt_engine.delegation_chain.is_some() {
@@ -511,7 +558,7 @@ impl SDJWTHolder {
         self.sign_key_binding_jwt(nonce, aud, sd_hash).await
     }
 
-    /// Signs a Key Binding JWT carrying `sd_hash`.
+    /// Signs a Key Binding JWT carrying `sd_hash` and the extra claims already in its payload.
     async fn sign_key_binding_jwt(
         &mut self,
         nonce: String,

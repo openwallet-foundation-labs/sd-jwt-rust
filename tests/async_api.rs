@@ -758,6 +758,125 @@ fn holder_requires_a_kb_signer_for_key_binding() {
     assert_err_contains(result, "Key Binding requires a Key Binding signer");
 }
 
+fn extra_kb_claims() -> Map<String, Value> {
+    json!({"transaction_data_hashes": ["fk3"], "transaction_data_hashes_alg": "sha-256"})
+        .as_object()
+        .unwrap()
+        .clone()
+}
+
+async fn holder_with_kb_signer(signer: Box<dyn SDJWTSigner>) -> SDJWTHolder {
+    SDJWTHolder::new(
+        Box::new(builtin_verifier(&[K1])),
+        Some(signer),
+        issued_by_k1(COMPACT),
+        COMPACT,
+    )
+    .await
+    .unwrap()
+}
+
+/// Presents `given_name` with `kb_claims` in the Key Binding JWT.
+async fn present_with_kb_claims(
+    holder: &mut SDJWTHolder,
+    kb_claims: Map<String, Value>,
+) -> Result<String> {
+    holder
+        .create_presentation_with_kb_claims(
+            given_name_only(),
+            NONCE.to_owned(),
+            AUD.to_owned(),
+            kb_claims,
+        )
+        .await
+}
+
+/// The Key Binding JWT's claims that a Verifier returns, expecting Key Binding if asked.
+async fn verified_kb_claims(presentation: String, key_binding: bool) -> Option<Map<String, Value>> {
+    SDJWTVerifier::new(
+        Box::new(builtin_verifier(&[K1])),
+        presentation,
+        key_binding.then(|| AUD.to_owned()),
+        key_binding.then(|| NONCE.to_owned()),
+        COMPACT,
+    )
+    .await
+    .unwrap()
+    .key_binding_claims
+}
+
+#[test]
+fn extra_kb_claims_arrive_verified() {
+    let claims = block_on(async {
+        let mut holder = holder_with_kb_signer(Box::new(builtin_signer(HOLDER_KEY, None))).await;
+        let presentation = present_with_kb_claims(&mut holder, extra_kb_claims())
+            .await
+            .unwrap();
+        verified_kb_claims(presentation, true).await
+    })
+    .unwrap();
+
+    assert_eq!(claims["transaction_data_hashes"], json!(["fk3"]));
+    assert_eq!(claims["transaction_data_hashes_alg"], "sha-256");
+    assert_eq!(claims["aud"], AUD);
+    assert_eq!(claims["nonce"], NONCE);
+}
+
+#[rstest]
+fn reserved_kb_claims_are_refused(#[values("iat", "aud", "nonce", "sd_hash")] name: &str) {
+    let mut kb_claims = extra_kb_claims();
+    kb_claims.insert(name.to_owned(), json!("x"));
+
+    let result = block_on(async {
+        // The signer fails, so the name is refused before anything is signed.
+        let mut holder = holder_with_kb_signer(Box::new(FailingSigner)).await;
+        present_with_kb_claims(&mut holder, kb_claims).await
+    });
+
+    assert!(
+        matches!(&result, Err(Error::InvalidInput(m)) if m.contains(name)),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn extra_kb_claims_do_not_carry_over() {
+    let claims = block_on(async {
+        let mut holder = holder_with_kb_signer(Box::new(builtin_signer(HOLDER_KEY, None))).await;
+        present_with_kb_claims(&mut holder, extra_kb_claims())
+            .await
+            .unwrap();
+        let second = holder
+            .create_presentation(
+                given_name_only(),
+                Some(NONCE.to_owned()),
+                Some(AUD.to_owned()),
+            )
+            .await
+            .unwrap();
+        verified_kb_claims(second, true).await
+    })
+    .unwrap();
+
+    assert_eq!(claims["nonce"], NONCE);
+    assert!(!claims.contains_key("transaction_data_hashes"));
+}
+
+#[test]
+fn unverified_kb_jwt_returns_no_claims() {
+    let claims = block_on(async {
+        let mut holder = holder_with_kb_signer(Box::new(builtin_signer(HOLDER_KEY, None))).await;
+        let presentation = present_with_kb_claims(&mut holder, extra_kb_claims())
+            .await
+            .unwrap();
+        // The KB-JWT is there; the Verifier just does not expect it.
+        assert!(!presentation.ends_with('~'));
+        verified_kb_claims(presentation, false).await
+    });
+
+    assert_eq!(claims, None);
+}
+
 #[test]
 fn verifier_applies_the_kb_iat_window() {
     // Re-sign the Key Binding JWT as the Holder with an `iat` 400 seconds old.

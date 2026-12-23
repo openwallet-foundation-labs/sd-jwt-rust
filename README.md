@@ -224,6 +224,28 @@ For an array claim, give one entry per element, such as
 `{"nationalities": [false, true]}` to disclose only the second. Positions refer
 to the array as a Verifier sees it, so decoy digests are not counted.
 
+### Extra claims in the Key Binding JWT
+
+`SDJWTHolder::create_presentation_with_kb_claims` adds claims to the Key
+Binding JWT, for example the hashes of OpenID4VP `transaction_data`:
+
+```rust
+let kb_claims = json!({"transaction_data_hashes": [hash], "transaction_data_hashes_alg": "sha-256"});
+let presentation = holder.create_presentation_with_kb_claims(
+    claims_to_disclose, nonce, aud, kb_claims.as_object().unwrap().clone(),
+).await?;
+```
+
+The library sets `iat`, `aud`, `nonce` and `sd_hash` itself, so an extra claim
+with one of these names is an `Error::InvalidInput`. RFC 9901 §4.3 advises
+against extra claims without a compelling reason, as they may harm
+interoperability.
+
+After verifying a Key Binding JWT, the Verifier has all its claims in
+`key_binding_claims`, which is `None` if none was verified. The library does not
+interpret the extra ones: compare their values, such as
+`transaction_data_hashes`, with your own request.
+
 ### Synchronous API
 
 With the `sync` feature, `sd_jwt_rs::sync` has non-async versions of
