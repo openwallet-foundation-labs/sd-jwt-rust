@@ -8,6 +8,7 @@ use crate::utils::{
     now_seconds, numeric_date,
 };
 
+pub use async_trait::async_trait;
 use error::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -32,6 +33,8 @@ mod disclosure;
 pub mod error;
 pub mod holder;
 pub mod issuer;
+#[cfg(feature = "sync")]
+pub mod sync;
 pub mod utils;
 pub mod verifier;
 
@@ -378,7 +381,7 @@ impl SDJWTCommon {
     /// verifier's algorithm allowlist (RFC 8725 §3.1) before invoking
     /// `verify`, so the (attacker-controlled) header `alg` can never select
     /// the verification algorithm regardless of the verifier implementation.
-    fn verify_compact_jws(
+    async fn verify_compact_jws(
         jwt: &str,
         request: &SDJWTKeyRequest,
         signature_verifier: &dyn SDJWTSignatureVerifier,
@@ -397,46 +400,56 @@ impl SDJWTCommon {
         let (protected, payload, signature) = Self::split_jwt(jwt)?;
         let message = format!("{protected}.{payload}");
         let signature = base64url_decode(&signature)?;
-        signature_verifier.verify(message.as_bytes(), &signature, request)?;
+        signature_verifier
+            .verify(message.as_bytes(), &signature, request)
+            .await?;
         jwt_payload_decode(&payload)
     }
 
-    /// Process the Issuer-signed JWT and return its payload claims.
-    ///
-    /// Every signature's protected header is first checked — `alg` rejection
-    /// (via `build_key_request`) and decoding — before any signature-verifier
-    /// call; such failures reject the input under every
-    /// `signature_policy`. Only the cryptographic checks are subject to the
-    /// policy. They are gated on a signature verifier, so a Holder may opt out of
-    /// signature verification with `None` while the library still rejects a
-    /// malformed or expired Issuer JWT.
-    fn process_issuer_jwt(
+    /// Verifies the Issuer signatures under `signature_policy` and returns the claims.
+    async fn process_issuer_jwt(
         &self,
-        signature_verifier: Option<&dyn SDJWTSignatureVerifier>,
+        signature_verifier: &dyn SDJWTSignatureVerifier,
         signature_policy: SDJWTSignaturePolicy,
     ) -> Result<Map<String, Value>> {
-        let sd_jwt = self
-            .unverified_sd_jwt
-            .as_ref()
-            .ok_or(Error::InvalidState("Cannot reference jwt".to_string()))?;
-        let (_, payload, _) = Self::split_jwt(sd_jwt)?;
-        let signatures = self
-            .signatures
+        let signatures = self.issuer_signature_requests()?;
+        Self::verify_issuer_signatures(&signatures, signature_verifier, signature_policy).await?;
+        self.issuer_claims()
+    }
+
+    /// Like [Self::process_issuer_jwt], without verifying any signature.
+    fn process_issuer_jwt_unverified(&self) -> Result<Map<String, Value>> {
+        self.issuer_signature_requests()?;
+        self.issuer_claims()
+    }
+
+    /// Each Issuer signature as a compact JWS with its key request.
+    fn issuer_signature_requests(&self) -> Result<Vec<(String, SDJWTKeyRequest)>> {
+        let (_, payload, _) = Self::split_jwt(self.issuer_jwt()?)?;
+        self.signatures
             .iter()
             .map(|signature| {
                 let jwt = format!("{}.{payload}.{}", signature.protected, signature.signature);
                 let request = self.build_key_request(&jwt, signature.header.kid.as_deref())?;
                 Ok((jwt, request))
             })
-            .collect::<Result<Vec<_>>>()?;
-        if let Some(signature_verifier) = signature_verifier {
-            Self::verify_issuer_signatures(&signatures, signature_verifier, signature_policy)?;
-        }
+            .collect()
+    }
+
+    /// The Issuer-signed JWT's payload claims, with `exp` and `nbf` checked.
+    fn issuer_claims(&self) -> Result<Map<String, Value>> {
+        let (_, payload, _) = Self::split_jwt(self.issuer_jwt()?)?;
         let claims = jwt_payload_decode(&payload)?;
         // A present `aud` in the Issuer-signed JWT is deliberately not checked
         // here: `expected_aud` applies to the Key Binding JWT.
         Self::check_validity_period(&claims)?;
         Ok(claims)
+    }
+
+    fn issuer_jwt(&self) -> Result<&String> {
+        self.unverified_sd_jwt
+            .as_ref()
+            .ok_or(Error::InvalidState("Cannot reference jwt".to_string()))
     }
 
     /// Verify the Issuer signatures under `signature_policy`.
@@ -445,14 +458,14 @@ impl SDJWTCommon {
     /// signatures are not offered to `signature_verifier` — and if none
     /// verifies, a single signature's error is returned unchanged while
     /// several are combined into one [Error::InvalidInput].
-    fn verify_issuer_signatures(
+    async fn verify_issuer_signatures(
         signatures: &[(String, SDJWTKeyRequest)],
         signature_verifier: &dyn SDJWTSignatureVerifier,
         signature_policy: SDJWTSignaturePolicy,
     ) -> Result<()> {
         let mut failures = Vec::new();
         for (index, (jwt, request)) in signatures.iter().enumerate() {
-            match Self::verify_compact_jws(jwt, request, signature_verifier) {
+            match Self::verify_compact_jws(jwt, request, signature_verifier).await {
                 Ok(_) if signature_policy == SDJWTSignaturePolicy::Any => return Ok(()),
                 Ok(_) => {}
                 Err(err) if signature_policy == SDJWTSignaturePolicy::All => return Err(err),

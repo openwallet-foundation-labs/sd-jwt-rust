@@ -4,11 +4,13 @@
 
 use crate::error::{Error, Result};
 use crate::utils::{base64url_decode, base64url_encode, MaybeSend, MaybeSync};
+use async_trait::async_trait;
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::Arc;
 
 /// Which signature an [SDJWTSignatureVerifier] call concerns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,13 +70,15 @@ pub struct SDJWTKeyRequest {
 ///
 /// An Issuer signs with one signer per signature (see [crate::SDJWTIssuer::add_signature]);
 /// a Holder signs Key Binding JWTs with its own signer.
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), async_trait)]
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), async_trait(?Send))]
 pub trait SDJWTSigner: MaybeSend + MaybeSync {
     /// Header parameters the library writes to the protected header of every
     /// JWS this signer signs: the `alg` of [Self::sign] and the parameters
     /// identifying its key.
     fn header(&self) -> Result<SDJWTSignerHeader>;
     /// Sign `message` with this signer's key.
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>>;
+    async fn sign(&self, message: &[u8]) -> Result<Vec<u8>>;
 }
 
 /// An [SDJWTSigner]'s protected header parameters
@@ -163,13 +167,20 @@ impl SDJWTSignerHeader {
 /// Issuer-signed JWT and the Holder's over the Key Binding JWT.
 /// `message` is the raw JWS signing input; `signature` is raw bytes.
 /// Key selection and trust are the implementation's responsibility, see [SDJWTKeyRequest].
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), async_trait)]
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), async_trait(?Send))]
 pub trait SDJWTSignatureVerifier: MaybeSend + MaybeSync {
     /// JWS `alg` values accepted when verifying a `role` signature — the
     /// RFC 8725 §3.1 algorithm allowlist.
     /// JWT whose header `alg` is not in this list is rejected.
     fn allowed_algs(&self, role: SDJWTSignatureRole) -> Result<Vec<String>>;
     /// Verify `signature` over `message` for the signer `request` describes.
-    fn verify(&self, message: &[u8], signature: &[u8], request: &SDJWTKeyRequest) -> Result<()>;
+    async fn verify(
+        &self,
+        message: &[u8],
+        signature: &[u8],
+        request: &SDJWTKeyRequest,
+    ) -> Result<()>;
 }
 
 /// A key bundled with the JWS `alg` wire name (e.g. `"ES256"`) it is used
@@ -256,17 +267,29 @@ impl SDJWTSignerBuiltin {
     }
 }
 
-impl SDJWTSigner for SDJWTSignerBuiltin {
-    fn header(&self) -> Result<SDJWTSignerHeader> {
-        Ok(self.header.clone())
+impl SDJWTSignerBuiltin {
+    pub(crate) fn signer_header(&self) -> SDJWTSignerHeader {
+        self.header.clone()
     }
 
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>> {
         let algorithm = Algorithm::from_str(&self.key.alg)
             .map_err(|e| Error::DeserializationError(e.to_string()))?;
         let signature = jsonwebtoken::crypto::sign(message, &self.key.key, algorithm)
             .map_err(|e| Error::DeserializationError(e.to_string()))?;
         base64url_decode(&signature)
+    }
+}
+
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), async_trait)]
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), async_trait(?Send))]
+impl SDJWTSigner for SDJWTSignerBuiltin {
+    fn header(&self) -> Result<SDJWTSignerHeader> {
+        Ok(self.signer_header())
+    }
+
+    async fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
+        self.sign_message(message)
     }
 }
 
@@ -357,10 +380,10 @@ impl SDJWTSignatureVerifierBuiltin {
     }
 }
 
-impl SDJWTSignatureVerifier for SDJWTSignatureVerifierBuiltin {
+impl SDJWTSignatureVerifierBuiltin {
     /// The policy declared at [Self::new] for `role`. The Key Binding list
     /// is optional there: undeclared, KB verification fails closed.
-    fn allowed_algs(&self, role: SDJWTSignatureRole) -> Result<Vec<String>> {
+    pub(crate) fn allowed_algs_for(&self, role: SDJWTSignatureRole) -> Result<Vec<String>> {
         match role {
             SDJWTSignatureRole::IssuerJwt => Ok(self.allowed_issuer_signing_algs.clone()),
             SDJWTSignatureRole::KeyBindingJwt => {
@@ -373,7 +396,12 @@ impl SDJWTSignatureVerifier for SDJWTSignatureVerifierBuiltin {
         }
     }
 
-    fn verify(&self, message: &[u8], signature: &[u8], request: &SDJWTKeyRequest) -> Result<()> {
+    pub(crate) fn verify_signature(
+        &self,
+        message: &[u8],
+        signature: &[u8],
+        request: &SDJWTKeyRequest,
+    ) -> Result<()> {
         let in_band_key;
         // Issuer-JWT key selection among the pre-trusted pinned keys: an
         // exact `kid` match wins, else the default key.
@@ -458,6 +486,60 @@ impl SDJWTSignatureVerifier for SDJWTSignatureVerifierBuiltin {
     }
 }
 
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), async_trait)]
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), async_trait(?Send))]
+impl SDJWTSignatureVerifier for SDJWTSignatureVerifierBuiltin {
+    fn allowed_algs(&self, role: SDJWTSignatureRole) -> Result<Vec<String>> {
+        self.allowed_algs_for(role)
+    }
+
+    async fn verify(
+        &self,
+        message: &[u8],
+        signature: &[u8],
+        request: &SDJWTKeyRequest,
+    ) -> Result<()> {
+        self.verify_signature(message, signature, request)
+    }
+}
+
+/// Forwards [SDJWTSigner] and [SDJWTSignatureVerifier] through a smart pointer.
+macro_rules! forward_providers {
+    ($pointer:ident) => {
+        #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), async_trait)]
+        #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), async_trait(?Send))]
+        impl<T: SDJWTSigner + ?Sized> SDJWTSigner for $pointer<T> {
+            fn header(&self) -> Result<SDJWTSignerHeader> {
+                (**self).header()
+            }
+
+            async fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
+                (**self).sign(message).await
+            }
+        }
+
+        #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), async_trait)]
+        #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), async_trait(?Send))]
+        impl<T: SDJWTSignatureVerifier + ?Sized> SDJWTSignatureVerifier for $pointer<T> {
+            fn allowed_algs(&self, role: SDJWTSignatureRole) -> Result<Vec<String>> {
+                (**self).allowed_algs(role)
+            }
+
+            async fn verify(
+                &self,
+                message: &[u8],
+                signature: &[u8],
+                request: &SDJWTKeyRequest,
+            ) -> Result<()> {
+                (**self).verify(message, signature, request).await
+            }
+        }
+    };
+}
+
+forward_providers!(Box);
+forward_providers!(Arc);
+
 /// Whether `alg` names an HMAC (symmetric) JWS algorithm. SD-JWT never uses
 /// symmetric signatures — the Issuer JWT must be publicly verifiable and the
 /// Key Binding JWT is an asymmetric holder proof-of-possession — so accepting
@@ -497,19 +579,19 @@ pub(crate) fn signer_protected_header(
 
 /// Serialize `header` and `payload` and sign them with `signer` into a
 /// compact JWS.
-pub(crate) fn encode_jws(
+pub(crate) async fn encode_jws(
     header: &crate::ProtectedHeader,
-    payload: &impl Serialize,
+    payload: &(impl Serialize + Sync),
     signer: &dyn SDJWTSigner,
 ) -> Result<String> {
     let payload =
         serde_json::to_string(payload).map_err(|e| Error::DeserializationError(e.to_string()))?;
-    sign_encoded_payload(header, &base64url_encode(payload.as_bytes()), signer)
+    sign_encoded_payload(header, &base64url_encode(payload.as_bytes()), signer).await
 }
 
 /// Sign an already base64url-encoded `payload` under `header` with `signer`
 /// into a compact JWS.
-pub(crate) fn sign_encoded_payload(
+pub(crate) async fn sign_encoded_payload(
     header: &crate::ProtectedHeader,
     payload: &str,
     signer: &dyn SDJWTSigner,
@@ -517,11 +599,11 @@ pub(crate) fn sign_encoded_payload(
     let header =
         serde_json::to_string(header).map_err(|e| Error::DeserializationError(e.to_string()))?;
     let message = format!("{}.{payload}", base64url_encode(header.as_bytes()));
-    let signature = signer.sign(message.as_bytes())?;
+    let signature = signer.sign(message.as_bytes()).await?;
     Ok(format!("{message}.{}", base64url_encode(&signature)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod tests {
     use super::*;
     use serde_json::{json, Value};
@@ -570,35 +652,40 @@ mod tests {
         SDJWTSignerBuiltin::new(SDJWTKeyWithAlg::new(es256_signing_key(), "ES256")).unwrap()
     }
 
-    #[test]
-    fn builtin_sign_verify_round_trip() {
+    #[pollster::test]
+    async fn builtin_sign_verify_round_trip() {
         let signer = es256_signer();
         let verifier = SDJWTSignatureVerifierBuiltin::new(&["ES256"], None)
             .with_issuer_verifying_key(SDJWTKeyWithAlg::new(es256_verifying_key(), "ES256"))
             .unwrap();
         let message = b"header.payload";
-        let signature = signer.sign(message).unwrap();
+        let signature = signer.sign(message).await.unwrap();
         assert!(verifier
             .verify(message, &signature, &request("ES256"))
+            .await
             .is_ok());
         let mut tampered = signature.clone();
         tampered[0] ^= 0x01;
         assert!(verifier
             .verify(message, &tampered, &request("ES256"))
+            .await
             .is_err());
     }
 
-    #[test]
-    fn builtin_rejects_algorithm_outside_issuer_allowlist() {
+    #[pollster::test]
+    async fn builtin_rejects_algorithm_outside_issuer_allowlist() {
         let verifier = SDJWTSignatureVerifierBuiltin::new(&["ES256"], None)
             .with_issuer_verifying_key(SDJWTKeyWithAlg::new(es256_verifying_key(), "ES256"))
             .unwrap();
-        let err = verifier.verify(b"m", b"s", &request("HS256")).unwrap_err();
+        let err = verifier
+            .verify(b"m", b"s", &request("HS256"))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("unexpected signing algorithm"));
     }
 
-    #[test]
-    fn builtin_rejects_alg_allowed_but_not_bound_to_key() {
+    #[pollster::test]
+    async fn builtin_rejects_alg_allowed_but_not_bound_to_key() {
         // RFC 8725 §3.1: the key is used with exactly one algorithm even when
         // an explicit allowlist admits several. Asserting on the message
         // proves the rejection happens before the cryptographic operation —
@@ -610,12 +697,14 @@ mod tests {
             .with_issuer_verifying_key(SDJWTKeyWithAlg::new(es256_verifying_key(), "ES256"))
             .unwrap();
         let message = b"header.payload";
-        let signature = signer.sign(message).unwrap();
+        let signature = signer.sign(message).await.unwrap();
         assert!(verifier
             .verify(message, &signature, &request("ES256"))
+            .await
             .is_ok());
         let err = verifier
             .verify(message, &signature, &request("ES384"))
+            .await
             .unwrap_err();
         assert!(
             err.to_string()
@@ -640,14 +729,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn builtin_selects_issuer_verifying_key_by_kid() {
+    #[pollster::test]
+    async fn builtin_selects_issuer_verifying_key_by_kid() {
         // The header `kid` selects among the pre-trusted pinned keys; an
         // unknown `kid` falls back to the default key when one is bound and
         // fails otherwise — trust never leaves the registered set.
         let signer = es256_signer();
         let message = b"header.payload";
-        let signature = signer.sign(message).unwrap();
+        let signature = signer.sign(message).await.unwrap();
 
         let kid_only = SDJWTSignatureVerifierBuiltin::new(&["ES256"], None)
             .with_issuer_verifying_key_for_kid(
@@ -657,16 +746,19 @@ mod tests {
             .unwrap();
         let mut req = request("ES256");
         req.kid = Some("issuer-key-1".to_string());
-        assert!(kid_only.verify(message, &signature, &req).is_ok());
+        assert!(kid_only.verify(message, &signature, &req).await.is_ok());
         req.kid = Some("unknown".to_string());
-        let err = kid_only.verify(message, &signature, &req).unwrap_err();
+        let err = kid_only
+            .verify(message, &signature, &req)
+            .await
+            .unwrap_err();
         assert!(
             err.to_string()
                 .contains("no issuer verifying key registered for kid"),
             "got: {err}"
         );
         req.kid = None;
-        assert!(kid_only.verify(message, &signature, &req).is_err());
+        assert!(kid_only.verify(message, &signature, &req).await.is_err());
 
         let with_default = SDJWTSignatureVerifierBuiltin::new(&["ES256"], None)
             .with_issuer_verifying_key(SDJWTKeyWithAlg::new(es256_verifying_key(), "ES256"))
@@ -677,11 +769,11 @@ mod tests {
             )
             .unwrap();
         req.kid = Some("unknown".to_string());
-        assert!(with_default.verify(message, &signature, &req).is_ok());
+        assert!(with_default.verify(message, &signature, &req).await.is_ok());
     }
 
-    #[test]
-    fn builtin_kid_keys_carry_their_own_alg_binding() {
+    #[pollster::test]
+    async fn builtin_kid_keys_carry_their_own_alg_binding() {
         // Each key-set entry keeps one-key-one-alg: selecting a key by `kid`
         // also selects its bound algorithm, and the declared policy gates
         // every entry at registration.
@@ -693,7 +785,7 @@ mod tests {
             .unwrap();
         let mut req = request("ES256");
         req.kid = Some("es384-key".to_string());
-        let err = verifier.verify(b"m", b"s", &req).unwrap_err();
+        let err = verifier.verify(b"m", b"s", &req).await.unwrap_err();
         assert!(
             err.to_string()
                 .contains("does not match the issuer verifying key's algorithm"),
@@ -800,8 +892,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn builtin_rejects_key_binding_without_cnf_key() {
+    #[pollster::test]
+    async fn builtin_rejects_key_binding_without_cnf_key() {
         // A KB request with no in-band `cnf` key must not fall back to the pinned
         // Issuer key.
         let verifier = SDJWTSignatureVerifierBuiltin::new(&["ES256"], None)
@@ -809,17 +901,18 @@ mod tests {
             .unwrap();
         let mut req = request("ES256");
         req.role = SDJWTSignatureRole::KeyBindingJwt;
-        let err = verifier.verify(b"m", b"s", &req).unwrap_err();
+        let err = verifier.verify(b"m", b"s", &req).await.unwrap_err();
         assert!(
             err.to_string().contains("in-band `cnf` key"),
             "expected a missing-cnf-key error, got: {err}"
         );
     }
 
-    #[test]
-    fn builtin_verifier_without_key_fails() {
+    #[pollster::test]
+    async fn builtin_verifier_without_key_fails() {
         assert!(SDJWTSignatureVerifierBuiltin::new(&["ES256"], None)
             .verify(b"m", b"s", &request("ES256"))
+            .await
             .unwrap_err()
             .to_string()
             .contains("no issuer verifying key"));
@@ -842,29 +935,33 @@ mod tests {
         assert!(crate::ProtectedHeader::new("ES256".to_string(), None).is_ok());
     }
 
-    #[test]
-    fn encode_jws_produces_three_parts() {
+    #[pollster::test]
+    async fn encode_jws_produces_three_parts() {
         let signer = es256_signer();
         let header = crate::ProtectedHeader::new("ES256".to_string(), None).unwrap();
-        let jws = encode_jws(&header, &json!({"a": 1}), &signer).unwrap();
+        let jws = encode_jws(&header, &json!({"a": 1}), &signer)
+            .await
+            .unwrap();
         assert_eq!(jws.split('.').count(), 3);
     }
 
-    #[test]
-    fn encode_jws_emits_only_set_header_fields() {
+    #[pollster::test]
+    async fn encode_jws_emits_only_set_header_fields() {
         // Absent optional fields must not appear as JSON nulls in the minted
         // header — only `alg` (and `typ` when set) go on the wire.
         let signer = es256_signer();
-        let decoded_header = |typ: Option<&str>| -> Value {
+        let decoded_header = async |typ: Option<&str>| -> Value {
             let header =
                 crate::ProtectedHeader::new("ES256".to_string(), typ.map(str::to_owned)).unwrap();
-            let jws = encode_jws(&header, &json!({"a": 1}), &signer).unwrap();
+            let jws = encode_jws(&header, &json!({"a": 1}), &signer)
+                .await
+                .unwrap();
             let header_b64 = jws.split('.').next().unwrap();
             serde_json::from_slice(&base64url_decode(header_b64).unwrap()).unwrap()
         };
-        assert_eq!(decoded_header(None), json!({"alg": "ES256"}));
+        assert_eq!(decoded_header(None).await, json!({"alg": "ES256"}));
         assert_eq!(
-            decoded_header(Some("example+sd-jwt")),
+            decoded_header(Some("example+sd-jwt")).await,
             json!({"alg": "ES256", "typ": "example+sd-jwt"})
         );
     }
