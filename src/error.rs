@@ -47,6 +47,30 @@ pub enum Error {
     #[error("key not found: {0}")]
     KeyNotFound(String),
 
+    #[error("JWT is expired (`exp` is in the past)")]
+    Expired,
+
+    #[error("JWT is not yet valid (`nbf` is in the future)")]
+    NotYetValid,
+
+    #[error("Invalid audience in {0}")]
+    InvalidAudience(String),
+
+    #[error("Invalid nonce in {0}")]
+    InvalidNonce(String),
+
+    #[error("Required claim `{0}` is missing")]
+    MissingRequiredClaim(String),
+
+    #[error("Key Binding is expected, but there is no KB-JWT")]
+    MissingKeyBinding,
+
+    #[error("{0}")]
+    KeyBindingNotFresh(String),
+
+    #[error("signature verification failed")]
+    SignatureVerificationFailed,
+
     #[cfg(feature = "delegate")]
     #[error("malformed delegation chain: {0}")]
     ChainParseError(String),

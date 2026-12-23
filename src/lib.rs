@@ -538,16 +538,12 @@ impl SDJWTCommon {
         let now = now_seconds()?;
         if let Some(exp) = numeric_date(payload, "exp")? {
             if exp < now.saturating_sub(CLOCK_SKEW_LEEWAY_SECONDS) as f64 {
-                return Err(Error::InvalidInput(
-                    "JWT is expired (`exp` is in the past)".to_string(),
-                ));
+                return Err(Error::Expired);
             }
         }
         if let Some(nbf) = numeric_date(payload, "nbf")? {
             if nbf > now.saturating_add(CLOCK_SKEW_LEEWAY_SECONDS) as f64 {
-                return Err(Error::InvalidInput(
-                    "JWT is not yet valid (`nbf` is in the future)".to_string(),
-                ));
+                return Err(Error::NotYetValid);
             }
         }
         Ok(())

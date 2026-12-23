@@ -449,7 +449,11 @@ async fn delegate_payload_appears_in_delegate_payloads() {
         SDJWTVerifierOptions::default(),
     )
     .await;
-    assert_input_error(result, "signature verification failed");
+    assert!(
+        matches!(result, Err(Error::SignatureVerificationFailed)),
+        "{:?}",
+        result.err()
+    );
 }
 
 #[pollster::test]
@@ -523,7 +527,7 @@ async fn final_kb_jwt_signed_by_the_wrong_key_is_rejected() {
     let presentation = present(chain.clone(), ISSUER_KEY, 0).await;
     let result = verify_kb(presentation).await;
     assert!(
-        matches!(&result, Err(Error::InvalidInput(msg)) if msg.contains("signature")),
+        matches!(result, Err(Error::SignatureVerificationFailed)),
         "{:?}",
         result.err()
     );
@@ -540,7 +544,7 @@ async fn final_kb_jwt_is_not_verified_against_the_issuers_cnf() {
     let presentation = present(chain, HOLDER_KEY, 0).await;
     let result = verify_kb(presentation).await;
     assert!(
-        matches!(&result, Err(Error::InvalidInput(msg)) if msg.contains("signature")),
+        matches!(result, Err(Error::SignatureVerificationFailed)),
         "{:?}",
         result.err()
     );
@@ -865,7 +869,11 @@ async fn key_binding_expected_without_final_kb_jwt_is_rejected() {
     for payloads in [vec![bound_payload("a")], vec![terminal_payload("a")]] {
         let chain = first_hop(payloads, ChainBindingMode::SdHash).await;
         let result = verify_kb(chain).await;
-        assert_input_error(result, "no final KB-JWT");
+        assert!(
+            matches!(result, Err(Error::MissingKeyBinding)),
+            "{:?}",
+            result.err()
+        );
     }
 }
 
@@ -962,7 +970,12 @@ async fn cnf_on_a_terminal_typ_binds_no_key() {
         assert_eq!(last_payload(&verifier), &as_map(bound_payload("a")));
         assert_eq!(cnfs(&verifier), &vec![Vec::<Jwk>::new()]);
     }
-    assert_input_error(verify_kb(terminal.clone()).await, "Key Binding is expected");
+    let without_kb_jwt = verify_kb(terminal.clone()).await;
+    assert!(
+        matches!(without_kb_jwt, Err(Error::MissingKeyBinding)),
+        "{:?}",
+        without_kb_jwt.err()
+    );
 
     // A KB-JWT signed with that key is still refused.
     let last = segments(&terminal)[1].join("~");
@@ -1218,18 +1231,25 @@ async fn verify_delegation_checks_the_last_links_aud_and_nonce() {
         .unwrap();
     assert_eq!(delegate_payloads(&received)[0].len(), 2);
 
-    for (aud, nonce, message) in [
-        (
-            Some("https://other.example.org"),
-            Some(LINK_NONCE),
-            "`aud` or `nonce`",
-        ),
-        (Some(LINK_AUD), Some("other-nonce"), "`aud` or `nonce`"),
-        (Some(LINK_AUD), None, "Either both"),
-        (None, Some(LINK_NONCE), "Either both"),
-    ] {
+    let other_aud = Some("https://other.example.org");
+    let wrong_aud = verify_delegation(chain.clone(), other_aud, Some(LINK_NONCE)).await;
+    assert!(
+        matches!(&wrong_aud, Err(Error::InvalidAudience(c)) if c == "chain link 0"),
+        "{:?}",
+        wrong_aud.err()
+    );
+    // The nonce is checked first, so it is the one reported when both are wrong.
+    for aud in [Some(LINK_AUD), other_aud] {
+        let wrong_nonce = verify_delegation(chain.clone(), aud, Some("other-nonce")).await;
+        assert!(
+            matches!(&wrong_nonce, Err(Error::InvalidNonce(c)) if c == "chain link 0"),
+            "{:?}",
+            wrong_nonce.err()
+        );
+    }
+    for (aud, nonce) in [(Some(LINK_AUD), None), (None, Some(LINK_NONCE))] {
         let result = verify_delegation(chain.clone(), aud, nonce).await;
-        assert_input_error(result, message);
+        assert_input_error(result, "Either both");
     }
 }
 
@@ -1893,7 +1913,7 @@ async fn expired_issuer_jwt_with_valid_links_is_rejected() {
     )
     .await;
     let result = verify(hand_built_terminal_chain(&expired)).await;
-    assert_input_error(result, "expired");
+    assert!(matches!(result, Err(Error::Expired)), "{:?}", result.err());
     let valid = issue_claims(
         SDJWTDigestAlgorithm::Sha256,
         claims(now() + 3600),
@@ -2977,7 +2997,12 @@ async fn required_claims_are_the_issuers_in_a_chain() {
     let chain = chain_on_issuer_claims(json!({"vct": "car"}), &[]);
     verify_requiring(chain.clone(), "vct").await.unwrap();
     // `scope` is only in the Delegate Payload.
-    assert_input_error(verify_requiring(chain, "scope").await, "`scope`");
+    let result = verify_requiring(chain, "scope").await;
+    assert!(
+        matches!(&result, Err(Error::MissingRequiredClaim(c)) if c == "scope"),
+        "{:?}",
+        result.err()
+    );
 }
 
 #[pollster::test]
@@ -2992,7 +3017,28 @@ async fn final_kb_jwt_with_an_aud_array_is_rejected() {
         format!("{body}~{kb_jwt}")
     };
     verify_kb(with_aud(json!(AUD))).await.unwrap();
-    assert_input_error(verify_kb(with_aud(json!([AUD]))).await, "audience");
+    let result = verify_kb(with_aud(json!([AUD]))).await;
+    assert!(
+        matches!(&result, Err(Error::InvalidAudience(c)) if c == "KB-JWT"),
+        "{:?}",
+        result.err()
+    );
+}
+
+#[pollster::test]
+async fn expired_final_kb_jwt_is_reported_as_expired() {
+    let chain = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
+    let presentation = present(chain, ISSUER_KEY_2, 0).await;
+    let (body, kb_jwt) = presentation.rsplit_once('~').unwrap();
+    let with_exp = |exp: i64| {
+        let kb_jwt = resign(kb_jwt, ISSUER_KEY_2, |_, claims| {
+            claims.insert("exp".to_owned(), json!(exp));
+        });
+        format!("{body}~{kb_jwt}")
+    };
+    verify_kb(with_exp(now() + 3600)).await.unwrap();
+    let result = verify_kb(with_exp(1)).await;
+    assert!(matches!(result, Err(Error::Expired)), "{:?}", result.err());
 }
 
 /// A terminal chain whose Delegate Payload nests `count` Disclosures, each 60 arrays deep.

@@ -479,9 +479,7 @@ impl SDJWTSignatureVerifierBuiltin {
         let signature = base64url_encode(signature);
         match jsonwebtoken::crypto::verify(&signature, message, key, algorithm) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(Error::InvalidInput(
-                "signature verification failed".to_string(),
-            )),
+            Ok(false) => Err(Error::SignatureVerificationFailed),
             Err(e) => Err(Error::DeserializationError(e.to_string())),
         }
     }
