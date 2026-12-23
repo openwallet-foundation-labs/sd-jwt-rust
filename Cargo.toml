@@ -20,6 +20,8 @@ rust_crypto = ["jsonwebtoken/rust_crypto"]
 aws_lc_rs = ["jsonwebtoken/aws_lc_rs"]
 # The synchronous API, in `sd_jwt_rs::sync`.
 sync = []
+# Delegate SD-JWT chains (draft-ietf-oauth-delegate-sd-jwt).
+delegate = []
 
 [dependencies]
 async-trait = "0.1"
