@@ -195,6 +195,26 @@ The Verifier does not check an `aud` in the Issuer-signed JWT, because
 `expected_aud` applies only to the Key Binding JWT. If your Issuers set `aud`,
 compare `verified_claims["aud"]` with your own identifier.
 
+### Verification errors
+
+A Verifier reports these failures with their own `Error` variants. The
+`component` is `Issuer-signed JWT`, `KB-JWT` (the Key Binding JWT) or, for a
+received delegation chain, `chain link {n}`, counted from 0:
+
+| Variant | Returned when |
+|---|---|
+| `Expired(component)` | `exp` of the Issuer-signed JWT or the KB-JWT is in the past |
+| `NotYetValid(component)` | `nbf` of the Issuer-signed JWT or the KB-JWT is in the future |
+| `InvalidAudience(component)` | `aud` of the KB-JWT, or of the last link of a received chain, is not the expected one |
+| `InvalidNonce(component)` | `nonce` of the KB-JWT, or of the last link of a received chain, is not the expected one |
+| `MissingRequiredClaim(claim)` | A claim named in `with_required_claims` is absent, or its Disclosure was withheld |
+| `MissingKeyBinding` | Key Binding is expected, but the presentation has no KB-JWT |
+| `KeyBindingNotFresh(reason)` | `iat` of the KB-JWT is outside the accepted window |
+| `SignatureVerificationFailed` | The signature of the Issuer-signed JWT or the KB-JWT does not verify; a custom signature verifier should return it too |
+
+Other failures are `InvalidInput` or a more specific variant, and the links of a
+delegation chain have their own `Chain...` variants, such as `ChainExpired`.
+
 ### Claims that are always disclosed
 
 RFC 9901 §9.7 requires that content critical to an SD-JWT's validity is not
@@ -359,7 +379,10 @@ Delegate Payload is written by a Holder, not by the Issuer.
 the key(s) that link binds, empty for a last link of type `kb+sd-jwt`.
 `delegation.link_claims`, aligned in the same way, has the link's own claims,
 such as `aud`, `nonce` and `iat`. The `delegate_payload` in it holds digests, not
-payloads, unless the link carries its single payload inline.
+payloads, unless the link carries its single payload inline. The library
+compares a link's `aud` and `nonce` only for the last link, in
+`verify_delegation` and `verify_delegation_from_transaction_data`; compare the
+others yourself.
 The final KB-JWT is verified only when `expected_aud` and `expected_nonce` are
 given; without them it must only be well-formed. Its claims are in
 `key_binding_claims`, not in `link_claims`.

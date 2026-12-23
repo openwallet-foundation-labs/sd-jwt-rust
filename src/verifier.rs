@@ -146,7 +146,7 @@ pub struct SDJWTVerifiedDelegation {
     pub delegate_payloads: Vec<Vec<Map<String, Value>>>,
     /// One entry per link, aligned with `delegate_payloads`: the key(s) its resolved alternative(s) bind, empty for a link of `typ` `kb+sd-jwt`, even if it has `cnf`.
     pub cnfs: Vec<Vec<Jwk>>,
-    /// One entry per link, aligned with `delegate_payloads`: the verified payload of the link's JWT.
+    /// One entry per link, aligned with `delegate_payloads`: the verified payload of the link's JWT; `aud` and `nonce` are not compared, except the last link's in `verify_delegation`.
     pub link_claims: Vec<Map<String, Value>>,
 }
 
@@ -2043,8 +2043,9 @@ mod tests {
         .await;
 
         assert!(
-            result.is_err(),
-            "Verifier accepted KB-JWT presentation with a future `iat`",
+            matches!(&result, Err(Error::KeyBindingNotFresh(m)) if m.contains("future")),
+            "{:?}",
+            result.err()
         );
     }
 

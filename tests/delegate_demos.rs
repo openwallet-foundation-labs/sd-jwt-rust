@@ -3104,16 +3104,17 @@ async fn extra_kb_claims_on_a_chain_arrive_verified() {
     let chain = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
     let presentation = present_with_extra_kb_claims(chain).await.unwrap();
 
-    let claims = verify_kb(presentation)
-        .await
-        .unwrap()
-        .key_binding_claims
-        .unwrap();
+    let verified = verify_kb(presentation).await.unwrap();
 
+    let claims = verified.key_binding_claims.unwrap();
     assert_eq!(claims["transaction_data_hashes"], json!(["fk3"]));
     assert_eq!(claims["transaction_data_hashes_alg"], "sha-256");
     assert_eq!(claims["aud"], AUD);
     assert_eq!(claims["nonce"], NONCE);
+    // The KB-JWT is not a link.
+    let link_claims = verified.delegation.unwrap().link_claims;
+    assert_eq!(link_claims.len(), 1);
+    assert!(!link_claims[0].contains_key("transaction_data_hashes"));
 }
 
 #[pollster::test]

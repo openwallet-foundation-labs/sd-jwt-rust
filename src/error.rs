@@ -47,15 +47,19 @@ pub enum Error {
     #[error("key not found: {0}")]
     KeyNotFound(String),
 
+    /// `exp` is in the past; holds the component: `Issuer-signed JWT` or `KB-JWT`.
     #[error("{0} is expired (`exp` is in the past)")]
     Expired(String),
 
+    /// `nbf` is in the future; holds the component: `Issuer-signed JWT` or `KB-JWT`.
     #[error("{0} is not yet valid (`nbf` is in the future)")]
     NotYetValid(String),
 
+    /// `aud` is not the expected one; holds the component: `KB-JWT` or `chain link {n}`.
     #[error("Invalid audience in {0}")]
     InvalidAudience(String),
 
+    /// `nonce` is not the expected one; holds the component: `KB-JWT` or `chain link {n}`.
     #[error("Invalid nonce in {0}")]
     InvalidNonce(String),
 
@@ -65,6 +69,7 @@ pub enum Error {
     #[error("Key Binding is expected, but there is no KB-JWT")]
     MissingKeyBinding,
 
+    /// The KB-JWT's `iat` is outside the accepted window; holds the reason.
     #[error("{0}")]
     KeyBindingNotFresh(String),
 

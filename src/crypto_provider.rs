@@ -176,6 +176,7 @@ pub trait SDJWTSignatureVerifier: MaybeSend + MaybeSync {
     /// JWT whose header `alg` is not in this list is rejected.
     fn allowed_algs(&self, role: SDJWTSignatureRole) -> Result<Vec<String>>;
     /// Verify `signature` over `message` for the signer `request` describes.
+    /// Return [Error::SignatureVerificationFailed] when the signature does not verify.
     async fn verify(
         &self,
         message: &[u8],
