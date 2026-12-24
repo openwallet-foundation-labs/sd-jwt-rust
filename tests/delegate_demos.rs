@@ -17,7 +17,7 @@ use base64::Engine;
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey};
 use rstest::rstest;
-use sd_jwt_rs::error::{Error, Result};
+use sd_jwt_rs::error::{Error, Result, SDJWTComponent};
 use sd_jwt_rs::issuer::ClaimsForSelectiveDisclosureStrategy;
 use sd_jwt_rs::{
     async_trait, ChainBindingMode, SDJWTDigestAlgorithm, SDJWTHolder, SDJWTIssuer, SDJWTKeyRequest,
@@ -789,7 +789,7 @@ async fn expired_delegate_payload_is_rejected() {
     let chain = delegate_with_lifetime(json!({"exp": PAST_EXP})).await;
     let result = verify(chain).await;
     assert!(
-        matches!(&result, Err(Error::ChainExpired { exp, .. }) if *exp == PAST_EXP as f64),
+        matches!(&result, Err(Error::ChainExpired { component: SDJWTComponent::ChainLink(0), exp }) if *exp == PAST_EXP as f64),
         "{:?}",
         result.err()
     );
@@ -800,7 +800,7 @@ async fn not_yet_valid_delegate_payload_is_rejected() {
     let chain = delegate_with_lifetime(json!({"nbf": FUTURE_NBF})).await;
     let result = verify(chain).await;
     assert!(
-        matches!(&result, Err(Error::ChainNotYetValid { nbf, .. }) if *nbf == FUTURE_NBF as f64),
+        matches!(&result, Err(Error::ChainNotYetValid { component: SDJWTComponent::ChainLink(0), nbf }) if *nbf == FUTURE_NBF as f64),
         "{:?}",
         result.err()
     );
@@ -1220,6 +1220,42 @@ async fn link_without_aud_or_nonce_is_rejected(
 }
 
 #[pollster::test]
+async fn wrong_aud_and_nonce_name_the_last_link() {
+    let chain = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
+    let chain = next_hop(
+        chain,
+        ISSUER_KEY_2,
+        0,
+        vec![terminal_payload("b")],
+        ChainBindingMode::SdHash,
+    )
+    .await;
+    let wrong_aud = verify_delegation(
+        chain.clone(),
+        Some("https://other.example.org"),
+        Some(LINK_NONCE),
+    )
+    .await;
+    assert!(
+        matches!(
+            &wrong_aud,
+            Err(Error::InvalidAudience(SDJWTComponent::ChainLink(1)))
+        ),
+        "{:?}",
+        wrong_aud.err()
+    );
+    let wrong_nonce = verify_delegation(chain, Some(LINK_AUD), Some("other-nonce")).await;
+    assert!(
+        matches!(
+            &wrong_nonce,
+            Err(Error::InvalidNonce(SDJWTComponent::ChainLink(1)))
+        ),
+        "{:?}",
+        wrong_nonce.err()
+    );
+}
+
+#[pollster::test]
 async fn verify_delegation_checks_the_last_links_aud_and_nonce() {
     let chain = first_hop(
         vec![bound_payload("a"), bound_payload("b")],
@@ -1234,7 +1270,10 @@ async fn verify_delegation_checks_the_last_links_aud_and_nonce() {
     let other_aud = Some("https://other.example.org");
     let wrong_aud = verify_delegation(chain.clone(), other_aud, Some(LINK_NONCE)).await;
     assert!(
-        matches!(&wrong_aud, Err(Error::InvalidAudience(c)) if c == "chain link 0"),
+        matches!(
+            &wrong_aud,
+            Err(Error::InvalidAudience(SDJWTComponent::ChainLink(0)))
+        ),
         "{:?}",
         wrong_aud.err()
     );
@@ -1242,7 +1281,10 @@ async fn verify_delegation_checks_the_last_links_aud_and_nonce() {
     for aud in [Some(LINK_AUD), other_aud] {
         let wrong_nonce = verify_delegation(chain.clone(), aud, Some("other-nonce")).await;
         assert!(
-            matches!(&wrong_nonce, Err(Error::InvalidNonce(c)) if c == "chain link 0"),
+            matches!(
+                &wrong_nonce,
+                Err(Error::InvalidNonce(SDJWTComponent::ChainLink(0)))
+            ),
             "{:?}",
             wrong_nonce.err()
         );
@@ -1914,7 +1956,7 @@ async fn expired_issuer_jwt_with_valid_links_is_rejected() {
     .await;
     let result = verify(hand_built_terminal_chain(&expired)).await;
     assert!(
-        matches!(&result, Err(Error::Expired(c)) if c == "Issuer-signed JWT"),
+        matches!(&result, Err(Error::Expired(SDJWTComponent::IssuerJwt))),
         "{:?}",
         result.err()
     );
@@ -1962,7 +2004,7 @@ async fn expired_link_payload_is_rejected() {
     });
     let result = verify(expired).await;
     assert!(
-        matches!(&result, Err(Error::ChainExpired { exp, .. }) if *exp == PAST_EXP as f64),
+        matches!(&result, Err(Error::ChainExpired { component: SDJWTComponent::ChainLink(0), exp }) if *exp == PAST_EXP as f64),
         "{:?}",
         result.err()
     );
@@ -1976,7 +2018,7 @@ async fn not_yet_valid_link_payload_is_rejected() {
     });
     let result = verify(early).await;
     assert!(
-        matches!(&result, Err(Error::ChainNotYetValid { nbf, .. }) if *nbf == FUTURE_NBF as f64),
+        matches!(&result, Err(Error::ChainNotYetValid { component: SDJWTComponent::ChainLink(0), nbf }) if *nbf == FUTURE_NBF as f64),
         "{:?}",
         result.err()
     );
@@ -3058,7 +3100,10 @@ async fn final_kb_jwt_with_an_aud_array_is_rejected() {
     verify_kb(with_aud(json!(AUD))).await.unwrap();
     let result = verify_kb(with_aud(json!([AUD]))).await;
     assert!(
-        matches!(&result, Err(Error::InvalidAudience(c)) if c == "KB-JWT"),
+        matches!(
+            &result,
+            Err(Error::InvalidAudience(SDJWTComponent::KeyBindingJwt))
+        ),
         "{:?}",
         result.err()
     );
@@ -3078,7 +3123,7 @@ async fn expired_final_kb_jwt_is_reported_as_expired() {
     verify_kb(with_exp(now() + 3600)).await.unwrap();
     let result = verify_kb(with_exp(1)).await;
     assert!(
-        matches!(&result, Err(Error::Expired(c)) if c == "KB-JWT"),
+        matches!(&result, Err(Error::Expired(SDJWTComponent::KeyBindingJwt))),
         "{:?}",
         result.err()
     );

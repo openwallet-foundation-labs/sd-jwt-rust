@@ -14,7 +14,7 @@ use base64::Engine;
 use jsonwebtoken::{DecodingKey, EncodingKey};
 use pollster::block_on;
 use rstest::rstest;
-use sd_jwt_rs::error::{Error, Result};
+use sd_jwt_rs::error::{Error, Result, SDJWTComponent};
 use sd_jwt_rs::issuer::ClaimsForSelectiveDisclosureStrategy;
 use sd_jwt_rs::{
     async_trait, KbJwtIatWindow, SDJWTHolder, SDJWTIssuer, SDJWTKeyRequest, SDJWTKeyWithAlg,
@@ -530,7 +530,7 @@ fn wrong_nonce_has_its_own_error() {
     let error = error_expecting(AUD, "other");
 
     assert!(
-        matches!(&error, Error::InvalidNonce(c) if c == "KB-JWT"),
+        matches!(&error, Error::InvalidNonce(SDJWTComponent::KeyBindingJwt)),
         "{error:?}"
     );
 }
@@ -540,7 +540,10 @@ fn wrong_audience_has_its_own_error() {
     let error = error_expecting("https://other.example", NONCE);
 
     assert!(
-        matches!(&error, Error::InvalidAudience(c) if c == "KB-JWT"),
+        matches!(
+            &error,
+            Error::InvalidAudience(SDJWTComponent::KeyBindingJwt)
+        ),
         "{error:?}"
     );
 }
@@ -675,13 +678,13 @@ fn expired_and_not_yet_valid_have_their_own_errors() {
 
     let expired = error_for(json!({"iss": "https://issuer.example.com", "exp": 1}));
     assert!(
-        matches!(&expired, Error::Expired(c) if c == "Issuer-signed JWT"),
+        matches!(&expired, Error::Expired(SDJWTComponent::IssuerJwt)),
         "{expired:?}"
     );
     // 2100-01-01.
     let early = error_for(json!({"iss": "https://issuer.example.com", "nbf": 4102444800u64}));
     assert!(
-        matches!(&early, Error::NotYetValid(c) if c == "Issuer-signed JWT"),
+        matches!(&early, Error::NotYetValid(SDJWTComponent::IssuerJwt)),
         "{early:?}"
     );
 }

@@ -2,7 +2,7 @@
 // https://www.dsr-corporation.com
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::error::Error;
+use crate::error::{Error, SDJWTComponent};
 use crate::utils::{
     base64_standard_decode, base64_standard_encode, base64url_decode, jwt_payload_decode,
     now_seconds, numeric_date,
@@ -485,7 +485,7 @@ impl SDJWTCommon {
         let claims = jwt_payload_decode(&payload)?;
         // A present `aud` in the Issuer-signed JWT is deliberately not checked
         // here: `expected_aud` applies to the Key Binding JWT.
-        Self::check_validity_period(&claims, "Issuer-signed JWT")?;
+        Self::check_validity_period(&claims, SDJWTComponent::IssuerJwt)?;
         Ok(claims)
     }
 
@@ -531,19 +531,22 @@ impl SDJWTCommon {
         )))
     }
 
-    fn check_validity_period(payload: &Map<String, Value>, component: &str) -> Result<()> {
+    fn check_validity_period(
+        payload: &Map<String, Value>,
+        component: SDJWTComponent,
+    ) -> Result<()> {
         // `exp`/`nbf` are optional and checked only when present. NumericDate
         // may be fractional, so parse as f64; a present-but-non-numeric value
         // fails closed instead of being skipped.
         let now = now_seconds()?;
         if let Some(exp) = numeric_date(payload, "exp")? {
             if exp < now.saturating_sub(CLOCK_SKEW_LEEWAY_SECONDS) as f64 {
-                return Err(Error::Expired(component.to_owned()));
+                return Err(Error::Expired(component));
             }
         }
         if let Some(nbf) = numeric_date(payload, "nbf")? {
             if nbf > now.saturating_add(CLOCK_SKEW_LEEWAY_SECONDS) as f64 {
-                return Err(Error::NotYetValid(component.to_owned()));
+                return Err(Error::NotYetValid(component));
             }
         }
         Ok(())
@@ -857,6 +860,7 @@ impl SDJWTCommon {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::SDJWTComponent;
     use crate::{utils, SDJWTCommon};
     use serde_json::json;
 
@@ -930,7 +934,8 @@ mod tests {
     fn check_validity_period_rejects_expired_fractional_exp() {
         // A fractional NumericDate in the past must be rejected, not skipped.
         let payload = json!({ "exp": 1000.5 }).as_object().unwrap().clone();
-        let err = SDJWTCommon::check_validity_period(&payload, "KB-JWT").unwrap_err();
+        let err = SDJWTCommon::check_validity_period(&payload, SDJWTComponent::KeyBindingJwt)
+            .unwrap_err();
         assert!(format!("{err}").contains("expired"), "got: {err}");
     }
 
@@ -938,7 +943,8 @@ mod tests {
     fn check_validity_period_rejects_non_numeric_exp() {
         // A present-but-non-numeric `exp` fails closed instead of being ignored.
         let payload = json!({ "exp": "1883000000" }).as_object().unwrap().clone();
-        let err = SDJWTCommon::check_validity_period(&payload, "KB-JWT").unwrap_err();
+        let err = SDJWTCommon::check_validity_period(&payload, SDJWTComponent::KeyBindingJwt)
+            .unwrap_err();
         assert!(format!("{err}").contains("NumericDate"), "got: {err}");
     }
 
@@ -948,7 +954,8 @@ mod tests {
             .as_object()
             .unwrap()
             .clone();
-        let err = SDJWTCommon::check_validity_period(&payload, "KB-JWT").unwrap_err();
+        let err = SDJWTCommon::check_validity_period(&payload, SDJWTComponent::KeyBindingJwt)
+            .unwrap_err();
         assert!(format!("{err}").contains("not yet valid"), "got: {err}");
     }
 
@@ -956,14 +963,16 @@ mod tests {
     fn check_validity_period_accepts_absent_and_valid() {
         assert!(SDJWTCommon::check_validity_period(
             &json!({}).as_object().unwrap().clone(),
-            "KB-JWT"
+            SDJWTComponent::KeyBindingJwt
         )
         .is_ok());
         let payload = json!({ "exp": 9999999999_u64, "nbf": 1_u64 })
             .as_object()
             .unwrap()
             .clone();
-        assert!(SDJWTCommon::check_validity_period(&payload, "KB-JWT").is_ok());
+        assert!(
+            SDJWTCommon::check_validity_period(&payload, SDJWTComponent::KeyBindingJwt).is_ok()
+        );
     }
 
     #[test]

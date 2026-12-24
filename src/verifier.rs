@@ -2,8 +2,7 @@
 // https://www.dsr-corporation.com
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::error::Error;
-use crate::error::Result;
+use crate::error::{Error, Result, SDJWTComponent};
 use crate::{SDJWTSerializationFormat, SDJWTSignaturePolicy};
 use serde_json::{Map, Value};
 use std::ops::Add;
@@ -482,13 +481,13 @@ impl SDJWTVerifier {
         if let Some((expected_aud, expected_nonce)) = key_binding {
             if open {
                 // A received chain is addressed to its Delegate Holder by the last link.
-                let last_link = || format!("chain link {}", chain.links.len() - 1);
+                let last_link = SDJWTComponent::ChainLink(chain.links.len() - 1);
                 let last_claim = |name| delegation.link_claims.last().and_then(|c| c.get(name));
                 if last_claim("nonce") != Some(&Value::String(expected_nonce)) {
-                    return Err(Error::InvalidNonce(last_link()));
+                    return Err(Error::InvalidNonce(last_link));
                 }
                 if last_claim("aud") != Some(&Value::String(expected_aud)) {
-                    return Err(Error::InvalidAudience(last_link()));
+                    return Err(Error::InvalidAudience(last_link));
                 }
             } else {
                 let key_binding_jwt = chain
@@ -568,7 +567,7 @@ impl SDJWTVerifier {
         let claims = self.verified_claims.as_object().ok_or_else(|| {
             Error::InvalidState("processed payload is not a JSON object".to_string())
         })?;
-        SDJWTCommon::check_validity_period(claims, "Issuer-signed JWT")?;
+        SDJWTCommon::check_validity_period(claims, SDJWTComponent::IssuerJwt)?;
         if let Some(missing) = required_claims
             .iter()
             .find(|claim| !claims.contains_key(claim.as_str()))
@@ -662,13 +661,13 @@ impl SDJWTVerifier {
             self.signature_verifier.as_ref(),
         )
         .await?;
-        SDJWTCommon::check_validity_period(&claims, "KB-JWT")?;
+        SDJWTCommon::check_validity_period(&claims, SDJWTComponent::KeyBindingJwt)?;
         if claims.get("nonce") != Some(&Value::String(expected_nonce)) {
-            return Err(Error::InvalidNonce("KB-JWT".to_string()));
+            return Err(Error::InvalidNonce(SDJWTComponent::KeyBindingJwt));
         }
         // RFC 9901 §4.3: the KB-JWT `aud` is a single string.
         if claims.get("aud") != Some(&Value::String(expected_aud)) {
-            return Err(Error::InvalidAudience("KB-JWT".to_string()));
+            return Err(Error::InvalidAudience(SDJWTComponent::KeyBindingJwt));
         }
         // RFC 9901 §4.3 requires `iat` in the KB-JWT, and §7.3 step 5e that
         // the creation time it gives is within an acceptable window.
@@ -787,7 +786,7 @@ fn check_chain_validity(n: usize, payload: &Map<String, Value>, now: u64) -> Res
     if let Some(exp) = numeric_date(payload, "exp")? {
         if exp < now.saturating_sub(CLOCK_SKEW_LEEWAY_SECONDS) as f64 {
             return Err(Error::ChainExpired {
-                component: format!("chain link {n}"),
+                component: SDJWTComponent::ChainLink(n),
                 exp,
             });
         }
@@ -795,7 +794,7 @@ fn check_chain_validity(n: usize, payload: &Map<String, Value>, now: u64) -> Res
     if let Some(nbf) = numeric_date(payload, "nbf")? {
         if nbf > now.saturating_add(CLOCK_SKEW_LEEWAY_SECONDS) as f64 {
             return Err(Error::ChainNotYetValid {
-                component: format!("chain link {n}"),
+                component: SDJWTComponent::ChainLink(n),
                 nbf,
             });
         }
@@ -840,7 +839,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{KbJwtIatWindow, SDJWTVerifierOptions};
-    use crate::error::{Error, Result};
+    use crate::error::{Error, Result, SDJWTComponent};
 
     const PRIVATE_ISSUER_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgUr2bNKuBPOrAaxsR\nnbSH6hIhmNTxSGXshDSUD1a1y7ihRANCAARvbx3gzBkyPDz7TQIbjF+ef1IsxUwz\nX1KWpmlVv+421F7+c1sLqGk4HUuoVeN8iOoAcE547pJhUEJyf5Asc6pP\n-----END PRIVATE KEY-----\n";
     const PUBLIC_ISSUER_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEb28d4MwZMjw8+00CG4xfnn9SLMVM\nM19SlqZpVb/uNtRe/nNbC6hpOB1LqFXjfIjqAHBOeO6SYVBCcn+QLHOqTw==\n-----END PUBLIC KEY-----\n";
@@ -2136,7 +2135,10 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(&result, Err(Error::InvalidAudience(c)) if c == "KB-JWT"),
+            matches!(
+                &result,
+                Err(Error::InvalidAudience(SDJWTComponent::KeyBindingJwt))
+            ),
             "{:?}",
             result.err()
         );
@@ -2686,7 +2688,7 @@ mod tests {
         let sd_jwt = sd_jwt_with_disclosed_claims(&[("exp", json!(1683000300))], &[0]);
         let result = verify_compact(sd_jwt, Default::default()).await;
         assert!(
-            matches!(&result, Err(Error::Expired(c)) if c == "Issuer-signed JWT"),
+            matches!(&result, Err(Error::Expired(SDJWTComponent::IssuerJwt))),
             "{:?}",
             result.err()
         );
@@ -2697,7 +2699,7 @@ mod tests {
         let sd_jwt = sd_jwt_with_disclosed_claims(&[("nbf", json!(9999999999u64))], &[0]);
         let result = verify_compact(sd_jwt, Default::default()).await;
         assert!(
-            matches!(&result, Err(Error::NotYetValid(c)) if c == "Issuer-signed JWT"),
+            matches!(&result, Err(Error::NotYetValid(SDJWTComponent::IssuerJwt))),
             "{:?}",
             result.err()
         );

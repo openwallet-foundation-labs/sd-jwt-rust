@@ -4,6 +4,22 @@
 
 pub type Result<T> = ::core::result::Result<T, Error>;
 
+/// The JWT an [Error] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+#[non_exhaustive]
+pub enum SDJWTComponent {
+    #[strum(to_string = "Issuer-signed JWT")]
+    IssuerJwt,
+
+    #[strum(to_string = "KB-JWT")]
+    KeyBindingJwt,
+
+    /// A link of a delegation chain, counted from 0.
+    #[cfg(feature = "delegate")]
+    #[strum(to_string = "chain link {0}")]
+    ChainLink(usize),
+}
+
 #[derive(Debug, thiserror::Error, strum::IntoStaticStr)]
 #[non_exhaustive]
 pub enum Error {
@@ -47,21 +63,21 @@ pub enum Error {
     #[error("key not found: {0}")]
     KeyNotFound(String),
 
-    /// `exp` is in the past; holds the component: `Issuer-signed JWT` or `KB-JWT`.
+    /// `exp` of the Issuer-signed JWT or the KB-JWT is in the past.
     #[error("{0} is expired (`exp` is in the past)")]
-    Expired(String),
+    Expired(SDJWTComponent),
 
-    /// `nbf` is in the future; holds the component: `Issuer-signed JWT` or `KB-JWT`.
+    /// `nbf` of the Issuer-signed JWT or the KB-JWT is in the future.
     #[error("{0} is not yet valid (`nbf` is in the future)")]
-    NotYetValid(String),
+    NotYetValid(SDJWTComponent),
 
-    /// `aud` is not the expected one; holds the component: `KB-JWT` or `chain link {n}`.
+    /// `aud` of the KB-JWT, or of the last link of a received chain, is not the expected one.
     #[error("Invalid audience in {0}")]
-    InvalidAudience(String),
+    InvalidAudience(SDJWTComponent),
 
-    /// `nonce` is not the expected one; holds the component: `KB-JWT` or `chain link {n}`.
+    /// `nonce` of the KB-JWT, or of the last link of a received chain, is not the expected one.
     #[error("Invalid nonce in {0}")]
-    InvalidNonce(String),
+    InvalidNonce(SDJWTComponent),
 
     #[error("Required claim `{0}` is missing")]
     MissingRequiredClaim(String),
@@ -106,11 +122,11 @@ pub enum Error {
 
     #[cfg(feature = "delegate")]
     #[error("token lifetime invalid: {component} has expired (exp={exp})")]
-    ChainExpired { component: String, exp: f64 },
+    ChainExpired { component: SDJWTComponent, exp: f64 },
 
     #[cfg(feature = "delegate")]
     #[error("token lifetime invalid: {component} is not yet valid (nbf={nbf})")]
-    ChainNotYetValid { component: String, nbf: f64 },
+    ChainNotYetValid { component: SDJWTComponent, nbf: f64 },
 
     #[cfg(feature = "delegate")]
     #[error("delegation chain depth {0} exceeds configured limit")]
@@ -118,4 +134,57 @@ pub enum Error {
 
     #[error("{0}")]
     Unspecified(String),
+}
+
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod tests {
+    use super::{Error, SDJWTComponent};
+
+    #[test]
+    fn messages_name_the_component() {
+        for (error, message) in [
+            (
+                Error::Expired(SDJWTComponent::IssuerJwt),
+                "Issuer-signed JWT is expired (`exp` is in the past)",
+            ),
+            (
+                Error::NotYetValid(SDJWTComponent::KeyBindingJwt),
+                "KB-JWT is not yet valid (`nbf` is in the future)",
+            ),
+            (
+                Error::InvalidNonce(SDJWTComponent::KeyBindingJwt),
+                "Invalid nonce in KB-JWT",
+            ),
+        ] {
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
+    #[cfg(feature = "delegate")]
+    #[test]
+    fn messages_name_the_chain_link() {
+        let component = SDJWTComponent::ChainLink(3);
+        for (error, message) in [
+            (
+                Error::InvalidAudience(component),
+                "Invalid audience in chain link 3",
+            ),
+            (
+                Error::ChainExpired {
+                    component,
+                    exp: 1.5,
+                },
+                "token lifetime invalid: chain link 3 has expired (exp=1.5)",
+            ),
+            (
+                Error::ChainNotYetValid {
+                    component,
+                    nbf: 2.0,
+                },
+                "token lifetime invalid: chain link 3 is not yet valid (nbf=2)",
+            ),
+        ] {
+            assert_eq!(error.to_string(), message);
+        }
+    }
 }

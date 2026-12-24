@@ -6,7 +6,7 @@ use crate::{
     error, SDJWTFlattenedJson, SDJWTGeneralJson, SDJWTSerializationFormat, SDJWTSignaturePolicy,
     SDJWTUnprotectedHeader,
 };
-use error::{Error, Result};
+use error::{Error, Result, SDJWTComponent};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 #[cfg(feature = "delegate")]
@@ -219,7 +219,7 @@ impl SDJWTHolder {
         let processed = processed.as_object().ok_or_else(|| {
             Error::InvalidState("processed payload is not a JSON object".to_string())
         })?;
-        SDJWTCommon::check_validity_period(processed, "Issuer-signed JWT")?;
+        SDJWTCommon::check_validity_period(processed, SDJWTComponent::IssuerJwt)?;
 
         Ok(())
     }

@@ -198,8 +198,8 @@ compare `verified_claims["aud"]` with your own identifier.
 ### Verification errors
 
 A Verifier reports these failures with their own `Error` variants. The
-`component` is `Issuer-signed JWT`, `KB-JWT` (the Key Binding JWT) or, for a
-received delegation chain, `chain link {n}`, counted from 0:
+`component` is an `SDJWTComponent`: `IssuerJwt`, `KeyBindingJwt` (the KB-JWT)
+or, for a received delegation chain, `ChainLink(n)`, counted from 0:
 
 | Variant | Returned when |
 |---|---|
