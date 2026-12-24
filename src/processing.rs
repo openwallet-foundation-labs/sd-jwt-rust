@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::{DIGEST_ALG_KEY, SD_DIGESTS_KEY, SD_LIST_PREFIX};
 use log::debug;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The payload with every referenced Disclosure applied, after the checks of
 /// RFC 9901 §7.1 steps 2d to 5; `disclosures` maps digest to decoded Disclosure.
@@ -19,7 +19,7 @@ pub(crate) fn process_payload(
 ) -> Result<Value> {
     DisclosureProcessor {
         disclosures,
-        seen_digests: Vec::new(),
+        seen_digests: HashSet::new(),
         depth: 0,
     }
     .process(payload)
@@ -31,10 +31,10 @@ pub(crate) fn process_payload(
 pub(crate) fn process_delegate_payload(
     payload: &Map<String, Value>,
     disclosures: &HashMap<String, Value>,
-) -> Result<(Value, Vec<String>)> {
+) -> Result<(Value, HashSet<String>)> {
     let mut processor = DisclosureProcessor {
         disclosures,
-        seen_digests: Vec::new(),
+        seen_digests: HashSet::new(),
         depth: 0,
     };
     let unpacked = processor.unpack_disclosed_claims_in_object(payload)?;
@@ -46,7 +46,7 @@ const MAX_NESTING_DEPTH: usize = 128;
 
 struct DisclosureProcessor<'a> {
     disclosures: &'a HashMap<String, Value>,
-    seen_digests: Vec<String>,
+    seen_digests: HashSet<String>,
     depth: usize,
 }
 
@@ -59,7 +59,7 @@ impl DisclosureProcessor<'_> {
         // recursively via other Disclosures), the SD-JWT MUST be rejected.
         // `seen_digests` accumulates every digest encountered during
         // the recursive unpack, so any disclosure whose hash is absent from
-        // that list is unreferenced.
+        // that set is unreferenced.
         for disclosure_hash in self.disclosures.keys() {
             if !self.seen_digests.contains(disclosure_hash) {
                 return Err(Error::InvalidDisclosure(format!(
@@ -169,10 +169,9 @@ impl DisclosureProcessor<'_> {
             let digest = digest
                 .as_str()
                 .ok_or(Error::ConversionError("str".to_string()))?;
-            if self.seen_digests.contains(&digest.to_string()) {
+            if !self.seen_digests.insert(digest.to_string()) {
                 return Err(Error::DuplicateDigestError(digest.to_string()));
             }
-            self.seen_digests.push(digest.to_string());
 
             if let Some(value_for_digest) = self.disclosures.get(digest) {
                 let disclosure =
@@ -216,10 +215,9 @@ impl DisclosureProcessor<'_> {
         let digest = digest
             .as_str()
             .ok_or(Error::ConversionError("str".to_string()))?;
-        if self.seen_digests.contains(&digest.to_string()) {
+        if !self.seen_digests.insert(digest.to_string()) {
             return Err(Error::DuplicateDigestError(digest.to_string()));
         }
-        self.seen_digests.push(digest.to_string());
 
         if let Some(value_for_digest) = self.disclosures.get(digest) {
             let disclosure =
@@ -244,5 +242,65 @@ impl DisclosureProcessor<'_> {
         }
 
         Ok(None)
+    }
+}
+
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod tests {
+    use super::process_payload;
+    use rstest::rstest;
+    use serde_json::{json, Map, Value};
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    type Input = (Map<String, Value>, HashMap<String, Value>);
+
+    /// A payload with `count` digests in `_sd`, and their Disclosures.
+    fn properties(count: usize) -> Input {
+        let digests: Vec<String> = (0..count).map(|i| format!("{i:043}")).collect();
+        let disclosures = digests
+            .iter()
+            .map(|digest| (digest.clone(), json!(["salt", digest, true])))
+            .collect();
+        let payload = Map::from_iter([("_sd".to_owned(), json!(digests))]);
+        (payload, disclosures)
+    }
+
+    /// A payload with `count` digests in an array, and their Disclosures.
+    fn elements(count: usize) -> Input {
+        let digests: Vec<String> = (0..count).map(|i| format!("{i:043}")).collect();
+        let disclosures = digests
+            .iter()
+            .map(|digest| (digest.clone(), json!(["salt", true])))
+            .collect();
+        let stubs: Vec<Value> = digests.iter().map(|d| json!({ "...": d })).collect();
+        let payload = Map::from_iter([("list".to_owned(), json!(stubs))]);
+        (payload, disclosures)
+    }
+
+    /// The shortest of three runs, so that other work on the machine counts less.
+    fn processing_time(inputs: &[Input]) -> Duration {
+        (0..3)
+            .map(|_| {
+                let start = Instant::now();
+                for (payload, disclosures) in inputs {
+                    process_payload(payload, disclosures).unwrap();
+                }
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    }
+
+    #[rstest]
+    #[case::object_properties(properties)]
+    #[case::array_elements(elements)]
+    fn processing_time_is_linear_in_the_number_of_digests(#[case] input: fn(usize) -> Input) {
+        let one_large = processing_time(&[input(10_000)]);
+        let many_small = processing_time(&(0..100).map(|_| input(100)).collect::<Vec<_>>());
+        assert!(
+            one_large < many_small * 5,
+            "10,000 digests at once took {one_large:?}, in 100 payloads {many_small:?}"
+        );
     }
 }
