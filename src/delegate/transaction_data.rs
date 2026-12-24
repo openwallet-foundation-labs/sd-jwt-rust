@@ -174,6 +174,13 @@ pub struct DelegateTransactionRequest {
 }
 
 impl DelegateTransactionRequest {
+    /// The payloads the Holder would delegate, one per transaction, with nested Disclosures resolved.
+    ///
+    /// Fails if the request is invalid and could not be signed.
+    pub fn delegate_payloads(&self) -> Result<Vec<Map<String, Value>>> {
+        Ok(self.prepare(None)?.1.payloads)
+    }
+
     fn allowed(&self, algorithm: Algorithm) -> bool {
         self.transactions
             .iter()

@@ -2689,3 +2689,78 @@ async fn transaction_hashes_match_in_any_order(#[case] format: sd_jwt_rs::Delega
         .await
         .unwrap();
 }
+
+#[cfg(feature = "delegate-transaction-data")]
+#[rstest]
+#[case::sha256("sha-256", sha256)]
+#[case::sha384("sha-384", sha384)]
+#[pollster::test]
+async fn request_shows_the_payloads_that_are_signed(
+    #[case] algorithm: &str,
+    #[case] hash: fn(&str) -> String,
+) {
+    use sd_jwt_rs::{
+        DelegateDisclosure, DelegateFormat, DelegateTransactionData, DelegateTransactionRequest,
+        TransactionHashing,
+    };
+    let city = b64(br#"["s1","city","Denver"]"#);
+    let address = b64(json!(["s2", "address", {"_sd": [hash(&city)]}])
+        .to_string()
+        .as_bytes());
+    let item = b64(br#"["s3","drive"]"#);
+    let outer = b64(
+        json!(["s4", {"_sd": [hash(&address)], "scopes": ["park", {"...": hash(&item)}]}])
+            .to_string()
+            .as_bytes(),
+    );
+    let make = |disclosure| {
+        DelegateTransactionData::new(vec!["car".into()], DelegateFormat::DsdJwt, disclosure)
+            .unwrap()
+            .with_hash_algorithms(vec!["sha-256".into(), algorithm.into()])
+            .unwrap()
+            .encode()
+            .unwrap()
+    };
+    let mut request = DelegateTransactionRequest {
+        credential_id: "car".into(),
+        transactions: vec![
+            make(
+                DelegateDisclosure::from_encoded(outer.clone(), vec![address.clone(), city, item])
+                    .unwrap(),
+            ),
+            make(DelegateDisclosure::new(terminal_payload("B")).unwrap()),
+        ],
+        transaction_hashing: TransactionHashing::OpenId4Vp,
+    };
+    let shown = request.delegate_payloads().unwrap();
+    assert_eq!(
+        json!(shown),
+        json!([
+            {"address": {"city": "Denver"}, "scopes": ["park", "drive"]},
+            terminal_payload("B"),
+        ])
+    );
+    let mut alice = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY)).await;
+    let chain = alice
+        .delegate_from_transaction_data(
+            &request,
+            LINK_AUD.into(),
+            LINK_NONCE.into(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let verified = SDJWTVerifier::verify_delegation_from_transaction_data(
+        issuer_verifier(),
+        chain,
+        LINK_AUD.into(),
+        LINK_NONCE.into(),
+        &request,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(verified.delegation.unwrap().delegate_payloads[0], shown);
+    request.transactions[0] = make(DelegateDisclosure::from_encoded(outer, vec![address]).unwrap());
+    assert!(request.delegate_payloads().is_err());
+}

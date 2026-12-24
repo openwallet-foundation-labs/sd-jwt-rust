@@ -202,6 +202,9 @@ pub(crate) struct LinkAlternatives {
     pub stubs: Vec<Value>,
     /// Outer and nested Disclosures, in the order they are serialized.
     pub disclosures: Vec<String>,
+    /// Each alternative with its nested Disclosures resolved, in order.
+    #[cfg(feature = "delegate-transaction-data")]
+    pub payloads: Vec<Map<String, Value>>,
 }
 
 /// Validate the alternatives and build link digests.
@@ -231,6 +234,8 @@ fn build_alternatives(
     let mut seen = HashSet::new();
     let mut stubs = Vec::with_capacity(delegate_payloads.len());
     let mut disclosures = Vec::new();
+    #[cfg(feature = "delegate-transaction-data")]
+    let mut payloads = Vec::with_capacity(delegate_payloads.len());
     let count = delegate_payloads.len();
     for prepared in delegate_payloads {
         let digest = algorithm.base64_hash(prepared.encoded.as_bytes());
@@ -255,6 +260,8 @@ fn build_alternatives(
             parse_delegate_jwk(cnf)?;
             with_cnf += 1;
         }
+        #[cfg(feature = "delegate-transaction-data")]
+        payloads.push(object);
     }
     let typ = if with_cnf == count {
         KB_SD_JWT_KB_TYP_HEADER
@@ -269,6 +276,8 @@ fn build_alternatives(
         typ,
         stubs,
         disclosures,
+        #[cfg(feature = "delegate-transaction-data")]
+        payloads,
     })
 }
 

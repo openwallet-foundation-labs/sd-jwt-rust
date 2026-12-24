@@ -387,6 +387,8 @@ let request = DelegateTransactionRequest {
     transactions: vec![EncodedDelegateTransaction::parse(encoded)?],
     transaction_hashing: TransactionHashing::OpenId4Vp,
 };
+// The Holder shows the user what it is asked to sign, with nested Disclosures resolved.
+let payloads = request.delegate_payloads()?;
 // The Holder signs the delegation.
 let chain = holder.delegate_from_transaction_data(
     &request, client_id.clone(), nonce.clone(), options,
