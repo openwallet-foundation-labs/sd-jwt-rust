@@ -85,13 +85,23 @@ pub(crate) fn generate_salt_mock() -> String {
 }
 
 pub(crate) fn jwt_payload_decode(b64data: &str) -> Result<serde_json::Map<String, Value>> {
-    serde_json::from_str(
-        &String::from_utf8(
-            base64url_decode(b64data).map_err(|e| DeserializationError(e.to_string()))?,
-        )
-        .map_err(|e| DeserializationError(e.to_string()))?,
+    let json = String::from_utf8(
+        base64url_decode(b64data).map_err(|e| DeserializationError(e.to_string()))?,
     )
-    .map_err(|e| DeserializationError(e.to_string()))
+    .map_err(|e| DeserializationError(e.to_string()))?;
+    json_object(&json, "JWT payload")
+}
+
+/// Parses `name` as a JSON object. For another type, serde_json's own error would repeat the value.
+pub(crate) fn json_object(json: &str, name: &str) -> Result<serde_json::Map<String, Value>> {
+    // Not as a `Value`: some features of serde_json give certain member names a meaning there.
+    serde_json::from_str::<serde_json::Map<String, Value>>(json).map_err(|e| {
+        DeserializationError(if e.is_data() {
+            format!("{name} must be a JSON object")
+        } else {
+            e.to_string()
+        })
+    })
 }
 
 /// A JWT NumericDate claim as `f64` (values may be fractional). `Ok(None)`

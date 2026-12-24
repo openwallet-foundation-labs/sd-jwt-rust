@@ -126,7 +126,7 @@ fn check_kb_jwt_iat(iat: f64, now: u64, window: &KbJwtIatWindow) -> Result<()> {
 
 /// RFC 9901 §4: a non-empty final component must be a KB-JWT, even when it is not verified.
 fn check_key_binding_jwt_form(jwt: &str) -> Result<()> {
-    let header = SDJWTCommon::parse_protected_header(jwt)?;
+    let header = SDJWTCommon::parse_protected_header(jwt, SDJWTComponent::KeyBindingJwt)?;
     if header.typ() != Some(KB_JWT_TYP_HEADER) {
         return Err(Error::InvalidInput("Invalid header type".to_string()));
     }
@@ -325,12 +325,13 @@ impl SDJWTVerifier {
             options,
         )
         .await?;
-        request.check_link(
-            chain
-                .links
-                .last()
-                .ok_or_else(|| Error::InvalidInput("Missing delegation link".into()))?,
-        )?;
+        let (n, link) = chain
+            .links
+            .iter()
+            .enumerate()
+            .next_back()
+            .ok_or_else(|| Error::InvalidInput("Missing delegation link".into()))?;
+        request.check_link(n, link)?;
         Ok(verified)
     }
 
@@ -534,7 +535,16 @@ impl SDJWTVerifier {
         keys: &[String],
     ) -> Result<(ProtectedHeader, Map<String, Value>)> {
         let failed = |reason: String| Error::ChainSignatureFailed { link: n, reason };
-        let header = SDJWTCommon::parse_protected_header(jwt).map_err(|e| failed(e.to_string()))?;
+        let component = SDJWTComponent::ChainLink(n);
+        // Its own error is returned as it is: the chain is not at fault.
+        let allowed = self
+            .signature_verifier
+            .allowed_algs(SDJWTSignatureRole::KeyBindingJwt)?;
+        let header = SDJWTCommon::parse_protected_header(jwt, component).map_err(|e| match e {
+            Error::AlgorithmNotAllowed { .. } => e,
+            e => failed(e.to_string()),
+        })?;
+        SDJWTCommon::check_allowed_alg(header.alg(), &allowed, component)?;
         if keys.is_empty() {
             return Err(failed("the preceding component binds no key".to_string()));
         }
@@ -556,6 +566,9 @@ impl SDJWTVerifier {
                 .await
             {
                 Ok(claims) => return Ok((header, claims)),
+                Err(Error::SignatureVerificationFailed(_)) => {
+                    reasons.push("the signature does not verify".to_string())
+                }
                 Err(e) => reasons.push(e.to_string()),
             }
         }
@@ -634,7 +647,8 @@ impl SDJWTVerifier {
             kb_iat_window,
             header_key_hints,
         } = check;
-        let header = SDJWTCommon::parse_protected_header(key_binding_jwt)?;
+        let header =
+            SDJWTCommon::parse_protected_header(key_binding_jwt, SDJWTComponent::KeyBindingJwt)?;
         if header.typ() != Some(KB_JWT_TYP_HEADER) {
             return Err(Error::InvalidInput("Invalid header type".to_string()));
         }
@@ -676,7 +690,7 @@ impl SDJWTVerifier {
         })?;
         check_kb_jwt_iat(iat, now_seconds()?, kb_iat_window)?;
         if claims.get(KB_DIGEST_KEY) != Some(&Value::String(sd_hash)) {
-            return Err(Error::InvalidInput("Invalid digest in KB-JWT".to_string()));
+            return Err(Error::InvalidSdHash);
         }
 
         Ok(claims)
@@ -2465,9 +2479,12 @@ mod tests {
         match result {
             Ok(_) => panic!("verifier accepted an `alg` outside the verifier's allowlist"),
             Err(err) => assert!(
-                err.to_string()
-                    .contains("not an allowed verification algorithm for the Issuer-signed JWT"),
-                "expected an allowlist rejection, got: {err}"
+                matches!(
+                    &err,
+                    Error::AlgorithmNotAllowed { component: SDJWTComponent::IssuerJwt, reason }
+                        if reason.contains("not an allowed verification algorithm")
+                ),
+                "expected an allowlist rejection, got: {err:?}"
             ),
         }
     }
@@ -2521,9 +2538,12 @@ mod tests {
         match result {
             Ok(_) => panic!("verifier accepted a KB-JWT `alg` outside the verifier's allowlist"),
             Err(err) => assert!(
-                err.to_string()
-                    .contains("not an allowed verification algorithm for the Key Binding JWT"),
-                "expected a KB allowlist rejection, got: {err}"
+                matches!(
+                    &err,
+                    Error::AlgorithmNotAllowed { component: SDJWTComponent::KeyBindingJwt, reason }
+                        if reason.contains("not an allowed verification algorithm")
+                ),
+                "expected an allowlist rejection, got: {err:?}"
             ),
         }
     }
@@ -3074,7 +3094,7 @@ mod tests {
         .await
         .err()
         .expect("SHA-256 sd_hash must be rejected for a SHA-512 SD-JWT");
-        assert!(err.to_string().contains("Invalid digest in KB-JWT"));
+        assert!(matches!(err, Error::InvalidSdHash), "{err:?}");
     }
 
     #[pollster::test]

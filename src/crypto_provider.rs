@@ -176,7 +176,7 @@ pub trait SDJWTSignatureVerifier: MaybeSend + MaybeSync {
     /// JWT whose header `alg` is not in this list is rejected.
     fn allowed_algs(&self, role: SDJWTSignatureRole) -> Result<Vec<String>>;
     /// Verify `signature` over `message` for the signer `request` describes.
-    /// Return [Error::SignatureVerificationFailed] when the signature does not verify.
+    /// Return [Error::SignatureVerificationFailed] with `request.role.into()` when the signature does not verify.
     async fn verify(
         &self,
         message: &[u8],
@@ -404,6 +404,10 @@ impl SDJWTSignatureVerifierBuiltin {
         signature: &[u8],
         request: &SDJWTKeyRequest,
     ) -> Result<()> {
+        let not_allowed = |reason: String| Error::AlgorithmNotAllowed {
+            component: request.role.into(),
+            reason,
+        };
         let in_band_key;
         // Issuer-JWT key selection among the pre-trusted pinned keys: an
         // exact `kid` match wins, else the default key.
@@ -422,8 +426,8 @@ impl SDJWTSignatureVerifierBuiltin {
                 // symmetric `alg`s; honoring one against the public `cnf` key
                 // bytes would let anyone forge (see `is_symmetric_alg`).
                 if is_symmetric_alg(&request.alg) {
-                    return Err(Error::InvalidInput(format!(
-                        "symmetric JWT `alg` \"{}\" is not acceptable for Key Binding JWT verification",
+                    return Err(not_allowed(format!(
+                        "symmetric JWT `alg` {:?} is not acceptable",
                         request.alg
                     )));
                 }
@@ -450,8 +454,8 @@ impl SDJWTSignatureVerifierBuiltin {
                     .iter()
                     .any(|alg| alg == &request.alg)
                 {
-                    return Err(Error::InvalidInput(format!(
-                        "unexpected signing algorithm: {}",
+                    return Err(not_allowed(format!(
+                        "unexpected signing algorithm: {:?}",
                         request.alg
                     )));
                 }
@@ -459,8 +463,8 @@ impl SDJWTSignatureVerifierBuiltin {
                 // `crypto::verify` below, which does not itself check
                 // key-family/alg consistency.
                 if request.alg != verifying.alg {
-                    return Err(Error::InvalidInput(format!(
-                        "JWT `alg` \"{}\" does not match the issuer verifying key's algorithm \"{}\"",
+                    return Err(not_allowed(format!(
+                        "JWT `alg` {:?} does not match the issuer verifying key's algorithm {:?}",
                         request.alg, verifying.alg
                     )));
                 }
@@ -469,7 +473,7 @@ impl SDJWTSignatureVerifierBuiltin {
             _ => {
                 return Err(Error::KeyNotFound(match &request.kid {
                     Some(kid) if !self.issuer_verifying_by_kid.is_empty() => {
-                        format!("no issuer verifying key registered for kid \"{kid}\"")
+                        format!("no issuer verifying key registered for kid {kid:?}")
                     }
                     _ => "no issuer verifying key configured".to_string(),
                 }))
@@ -480,7 +484,7 @@ impl SDJWTSignatureVerifierBuiltin {
         let signature = base64url_encode(signature);
         match jsonwebtoken::crypto::verify(&signature, message, key, algorithm) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(Error::SignatureVerificationFailed),
+            Ok(false) => Err(Error::SignatureVerificationFailed(request.role.into())),
             Err(e) => Err(Error::DeserializationError(e.to_string())),
         }
     }
@@ -553,18 +557,15 @@ pub(crate) fn is_symmetric_alg(alg: &str) -> bool {
 /// verify side (header parsing) and the issue side (`encode_jws`) pass
 /// through — so the library never accepts or mints such a token.
 pub(crate) fn reject_unacceptable_alg(alg: &str) -> Result<()> {
+    unacceptable_alg(alg).map_or(Ok(()), |reason| Err(Error::InvalidInput(reason)))
+}
+
+/// Why SD-JWT must never use `alg`, or `None` if it may.
+pub(crate) fn unacceptable_alg(alg: &str) -> Option<String> {
     if alg.eq_ignore_ascii_case("none") {
-        return Err(Error::InvalidInput(
-            "JWT `alg` \"none\" is not acceptable".to_string(),
-        ));
+        return Some("JWT `alg` \"none\" is not acceptable".to_string());
     }
-    if is_symmetric_alg(alg) {
-        return Err(Error::InvalidInput(format!(
-            "symmetric JWT `alg` \"{}\" is not acceptable",
-            alg
-        )));
-    }
-    Ok(())
+    is_symmetric_alg(alg).then(|| format!("symmetric JWT `alg` {alg:?} is not acceptable"))
 }
 
 /// The protected header of a JWS `signer` signs: its `alg` (rejected if
@@ -606,6 +607,7 @@ pub(crate) async fn sign_encoded_payload(
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod tests {
     use super::*;
+    use crate::error::SDJWTComponent;
     use serde_json::{json, Value};
 
     const PRIVATE_ISSUER_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgUr2bNKuBPOrAaxsR\nnbSH6hIhmNTxSGXshDSUD1a1y7ihRANCAARvbx3gzBkyPDz7TQIbjF+ef1IsxUwz\nX1KWpmlVv+421F7+c1sLqGk4HUuoVeN8iOoAcE547pJhUEJyf5Asc6pP\n-----END PRIVATE KEY-----\n";
@@ -707,9 +709,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.to_string()
-                .contains("does not match the issuer verifying key's algorithm"),
-            "got: {err}"
+            matches!(
+                &err,
+                Error::AlgorithmNotAllowed { component: SDJWTComponent::IssuerJwt, reason }
+                    if reason.contains("does not match the issuer verifying key's algorithm")
+            ),
+            "got: {err:?}"
         );
     }
 
@@ -787,9 +792,12 @@ mod tests {
         req.kid = Some("es384-key".to_string());
         let err = verifier.verify(b"m", b"s", &req).await.unwrap_err();
         assert!(
-            err.to_string()
-                .contains("does not match the issuer verifying key's algorithm"),
-            "got: {err}"
+            matches!(
+                &err,
+                Error::AlgorithmNotAllowed { component: SDJWTComponent::IssuerJwt, reason }
+                    if reason.contains("does not match the issuer verifying key's algorithm")
+            ),
+            "got: {err:?}"
         );
         let err = SDJWTSignatureVerifierBuiltin::new(&["ES256"], None)
             .with_issuer_verifying_key_for_kid(

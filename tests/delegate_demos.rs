@@ -377,6 +377,26 @@ fn last_payload(verifier: &SDJWTVerifier) -> &Map<String, Value> {
     link_payload(verifier, delegate_payloads(verifier).len() - 1)
 }
 
+/// Asserts a `TransactionMismatch` whose reason contains `needle`.
+#[cfg(feature = "delegate-transaction-data")]
+fn assert_mismatch_reason(result: Result<SDJWTVerifier>, needle: &str) {
+    match result {
+        Err(Error::TransactionMismatch(reason)) => {
+            assert!(reason.contains(needle), "{needle:?} not in {reason:?}")
+        }
+        other => panic!("expected TransactionMismatch, got {:?}", other.err()),
+    }
+}
+
+#[cfg(feature = "delegate-transaction-data")]
+fn assert_transaction_mismatch(result: Result<SDJWTVerifier>) {
+    assert!(
+        matches!(result, Err(Error::TransactionMismatch(_))),
+        "{:?}",
+        result.err()
+    );
+}
+
 /// Asserts an `InvalidInput` whose message contains `needle`.
 fn assert_input_error(result: Result<SDJWTVerifier>, needle: &str) {
     match result {
@@ -450,7 +470,12 @@ async fn delegate_payload_appears_in_delegate_payloads() {
     )
     .await;
     assert!(
-        matches!(result, Err(Error::SignatureVerificationFailed)),
+        matches!(
+            result,
+            Err(Error::SignatureVerificationFailed(
+                SDJWTComponent::IssuerJwt
+            ))
+        ),
         "{:?}",
         result.err()
     );
@@ -527,7 +552,12 @@ async fn final_kb_jwt_signed_by_the_wrong_key_is_rejected() {
     let presentation = present(chain.clone(), ISSUER_KEY, 0).await;
     let result = verify_kb(presentation).await;
     assert!(
-        matches!(result, Err(Error::SignatureVerificationFailed)),
+        matches!(
+            result,
+            Err(Error::SignatureVerificationFailed(
+                SDJWTComponent::KeyBindingJwt
+            ))
+        ),
         "{:?}",
         result.err()
     );
@@ -544,7 +574,12 @@ async fn final_kb_jwt_is_not_verified_against_the_issuers_cnf() {
     let presentation = present(chain, HOLDER_KEY, 0).await;
     let result = verify_kb(presentation).await;
     assert!(
-        matches!(result, Err(Error::SignatureVerificationFailed)),
+        matches!(
+            result,
+            Err(Error::SignatureVerificationFailed(
+                SDJWTComponent::KeyBindingJwt
+            ))
+        ),
         "{:?}",
         result.err()
     );
@@ -559,7 +594,7 @@ async fn final_kb_jwt_sd_hash_must_cover_the_last_link() {
     // A KB-JWT by the right key, with the right aud and nonce, over another chain.
     let result = verify_kb(format!("{chain_a}{kb_jwt_b}")).await;
     assert!(
-        matches!(&result, Err(Error::InvalidInput(msg)) if msg.contains("digest")),
+        matches!(result, Err(Error::InvalidSdHash)),
         "{:?}",
         result.err()
     );
@@ -595,7 +630,11 @@ async fn tamper_kb_sd_jwt_link_fails_verification() {
     let tampered = with_link(&chain, 0, format!("{signed}.{}", b64(&bytes)));
     let result = verify(tampered).await;
     assert!(
-        matches!(result, Err(Error::ChainSignatureFailed { link: 0, .. })),
+        matches!(
+            &result,
+            Err(Error::ChainSignatureFailed { link: 0, reason })
+                if reason == "the signature does not verify"
+        ),
         "{:?}",
         result.err()
     );
@@ -1382,7 +1421,13 @@ async fn link_alg_outside_the_allowlist_is_rejected() {
 
     let result = verify_with(Box::new(builtin_verifier(ALGS)), chain.clone(), None, None).await;
     assert!(
-        matches!(result, Err(Error::ChainSignatureFailed { link: 0, .. })),
+        matches!(
+            result,
+            Err(Error::AlgorithmNotAllowed {
+                component: SDJWTComponent::ChainLink(0),
+                ..
+            })
+        ),
         "{:?}",
         result.err()
     );
@@ -1924,6 +1969,96 @@ async fn too_many_alternatives_in_a_link_are_rejected() {
     let result = verify(with_decoys(MAX_DELEGATE_ALTERNATIVES)).await;
     assert!(
         matches!(&result, Err(Error::InvalidDelegatePayload(msg)) if msg.contains("at most")),
+        "{:?}",
+        result.err()
+    );
+}
+
+#[pollster::test]
+async fn link_with_alg_none_or_hmac_names_the_link() {
+    let hop1 = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
+    let chain = next_hop(
+        hop1,
+        ISSUER_KEY_2,
+        0,
+        vec![terminal_payload("b")],
+        ChainBindingMode::SdHash,
+    )
+    .await;
+    for (n, pem) in [(0, HOLDER_KEY), (1, ISSUER_KEY_2)] {
+        for alg in ["none", "HS256"] {
+            let edited = edit_link(&chain, n, pem, |header, _| {
+                header.insert("alg".into(), json!(alg));
+            });
+            let result = verify(edited).await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(Error::AlgorithmNotAllowed { component, .. })
+                        if *component == SDJWTComponent::ChainLink(n)
+                ),
+                "{:?}",
+                result.err()
+            );
+        }
+    }
+}
+
+#[cfg(feature = "delegate-transaction-data")]
+#[pollster::test]
+async fn mistake_in_the_own_request_does_not_look_like_a_wrong_chain() {
+    use sd_jwt_rs::{
+        DelegateDisclosure, DelegateFormat, DelegateTransactionData, DelegateTransactionRequest,
+        TransactionHashing,
+    };
+    let transaction = DelegateTransactionData::new(
+        vec!["car".into()],
+        DelegateFormat::DsdJwt,
+        DelegateDisclosure::new(bound_payload("a")).unwrap(),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let request = |transactions| DelegateTransactionRequest {
+        credential_id: "car".into(),
+        transactions,
+        transaction_hashing: TransactionHashing::Disabled,
+    };
+    let chain = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY))
+        .await
+        .delegate_from_transaction_data(
+            &request(vec![transaction.clone()]),
+            LINK_AUD.into(),
+            LINK_NONCE.into(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    // A chain that repeats a digest is a `DuplicateDigestError`, too.
+    let result = SDJWTVerifier::verify_delegation_from_transaction_data(
+        issuer_verifier(),
+        chain,
+        LINK_AUD.into(),
+        LINK_NONCE.into(),
+        &request(vec![transaction.clone(), transaction]),
+        SDJWTVerifierOptions::default(),
+    )
+    .await;
+    assert_input_error(result, "Invalid delegation transaction: ");
+}
+
+#[pollster::test]
+async fn verifier_without_holder_algorithms_does_not_blame_the_chain() {
+    let chain = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
+    let issuer_only = SDJWTSignatureVerifierBuiltin::new(ALGS, None)
+        .with_issuer_verifying_key(SDJWTKeyWithAlg::new(
+            DecodingKey::from_ec_pem(ISSUER_PUBLIC_KEY.as_bytes()).unwrap(),
+            DEFAULT_SIGNING_ALG,
+        ))
+        .unwrap();
+    let result = verify_with(Box::new(issuer_only), chain, None, None).await;
+    assert!(
+        matches!(result, Err(Error::KeyNotFound(_))),
         "{:?}",
         result.err()
     );
@@ -2700,7 +2835,7 @@ async fn delegation_transaction_round_trip() {
     );
     let mut other = request.clone();
     other.transactions[0] = request.transactions[0].transaction().encode().unwrap();
-    assert!(verify(&other).await.is_err());
+    assert_transaction_mismatch(verify(&other).await);
     let mut different = request.clone();
     different.transactions[0] = DelegateTransactionData::new(
         vec!["car".into()],
@@ -2712,7 +2847,7 @@ async fn delegation_transaction_round_trip() {
     .unwrap()
     .encode()
     .unwrap();
-    assert!(verify(&different).await.is_err());
+    assert_transaction_mismatch(verify(&different).await);
 }
 
 #[cfg(feature = "delegate-transaction-data")]
@@ -2768,16 +2903,16 @@ async fn transaction_alternatives_require_the_requested_disclosures() {
     assert_eq!(delegation.delegate_payloads[0][0]["scope"], "drive");
     let mut partial = request.clone();
     partial.transactions.pop();
-    assert!(SDJWTVerifier::verify_delegation_from_transaction_data(
+    let answers_another_request = SDJWTVerifier::verify_delegation_from_transaction_data(
         issuer_verifier(),
         chain,
         LINK_AUD.into(),
         LINK_NONCE.into(),
         &partial,
-        SDJWTVerifierOptions::default()
+        SDJWTVerifierOptions::default(),
     )
-    .await
-    .is_err());
+    .await;
+    assert_transaction_mismatch(answers_another_request);
     partial.transactions[0] = make(DelegateDisclosure::from_encoded(outer, vec![]).unwrap());
     assert!(alice
         .delegate_from_transaction_data(
@@ -2848,7 +2983,11 @@ async fn transaction_response_may_be_terminal_only_for_dsd_jwt(
             Default::default(),
         )
         .await;
-        assert_eq!(result.is_ok(), expected, "{:?}", result.err());
+        if expected {
+            result.unwrap();
+        } else {
+            assert_transaction_mismatch(result);
+        }
     }
 }
 
@@ -2923,7 +3062,7 @@ async fn transaction_hashes_match_in_any_order(#[case] format: sd_jwt_rs::Delega
     let missing_alg = edit_link(&chain, 0, HOLDER_KEY, |_, claims| {
         claims.remove("transaction_data_hashes_alg");
     });
-    assert!(verify(missing_alg).await.is_err());
+    assert_transaction_mismatch(verify(missing_alg).await);
     let replace_hashes = |value| {
         edit_link(&chain, 0, HOLDER_KEY, |_, claims| {
             claims.insert("transaction_data_hashes".into(), value);
@@ -2935,11 +3074,123 @@ async fn transaction_hashes_match_in_any_order(#[case] format: sd_jwt_rs::Delega
         json!([hashes[0], hashes[1], hashes[1]]),
         json!([hashes[0], null]),
     ] {
-        assert!(verify(replace_hashes(invalid)).await.is_err());
+        assert_transaction_mismatch(verify(replace_hashes(invalid)).await);
     }
     verify(replace_hashes(json!([hashes[1], hashes[0]])))
         .await
         .unwrap();
+    // The right hashes, but of an algorithm that the request does not allow.
+    let sha256_hashes: Vec<_> = request
+        .transactions
+        .iter()
+        .map(|t| sha256(t.as_str()))
+        .collect();
+    for (alg, needle) in [("sha-256", "not allow"), ("md5", "invalid")] {
+        let other_alg = edit_link(&chain, 0, HOLDER_KEY, |_, claims| {
+            claims.insert("transaction_data_hashes_alg".into(), json!(alg));
+            claims.insert("transaction_data_hashes".into(), json!(sha256_hashes));
+        });
+        assert_mismatch_reason(verify(other_alg).await, needle);
+    }
+}
+
+#[cfg(feature = "delegate-transaction-data")]
+#[pollster::test]
+async fn chain_with_a_digest_algorithm_the_request_does_not_allow_is_a_mismatch() {
+    use sd_jwt_rs::{
+        DelegateDisclosure, DelegateFormat, DelegateTransactionData, DelegateTransactionRequest,
+        TransactionHashing,
+    };
+    let transaction = DelegateTransactionData::new(
+        vec!["car".into()],
+        DelegateFormat::DsdJwt,
+        DelegateDisclosure::new(bound_payload("a")).unwrap(),
+    )
+    .unwrap();
+    let request = |algorithm: &str| DelegateTransactionRequest {
+        credential_id: "car".into(),
+        transactions: vec![transaction
+            .clone()
+            .with_hash_algorithms(vec![algorithm.into()])
+            .unwrap()
+            .encode()
+            .unwrap()],
+        transaction_hashing: TransactionHashing::Disabled,
+    };
+    let chain = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY))
+        .await
+        .delegate_from_transaction_data(
+            &request("sha-256"),
+            LINK_AUD.into(),
+            LINK_NONCE.into(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let verify = |request| async {
+        let request = request;
+        SDJWTVerifier::verify_delegation_from_transaction_data(
+            issuer_verifier(),
+            chain.clone(),
+            LINK_AUD.into(),
+            LINK_NONCE.into(),
+            &request,
+            SDJWTVerifierOptions::default(),
+        )
+        .await
+    };
+    verify(request("sha-256")).await.unwrap();
+    assert_transaction_mismatch(verify(request("sha-512")).await);
+
+    // Allowed, but the nested digest of the request fits SHA-256 only.
+    let nested = b64(br#"["salt","scope","drive"]"#);
+    let outer = json!(["salt", {"name": "a", "_sd": [sha256(&nested)]}]);
+    let disclosure =
+        DelegateDisclosure::from_encoded(b64(outer.to_string().as_bytes()), vec![nested]).unwrap();
+    let either = DelegateTransactionRequest {
+        credential_id: "car".into(),
+        transactions: vec![DelegateTransactionData::new(
+            vec!["car".into()],
+            DelegateFormat::DsdJwt,
+            disclosure,
+        )
+        .unwrap()
+        .with_hash_algorithms(vec!["sha-256".into(), "sha-512".into()])
+        .unwrap()
+        .encode()
+        .unwrap()],
+        transaction_hashing: TransactionHashing::Disabled,
+    };
+    let sha512_chain = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY))
+        .await
+        .delegate_from_transaction_data(
+            &request("sha-512"),
+            LINK_AUD.into(),
+            LINK_NONCE.into(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let result = SDJWTVerifier::verify_delegation_from_transaction_data(
+        issuer_verifier(),
+        sha512_chain,
+        LINK_AUD.into(),
+        LINK_NONCE.into(),
+        &either,
+        SDJWTVerifierOptions::default(),
+    )
+    .await;
+    assert_mismatch_reason(result, "does not fit");
+
+    // A mistake in the Verifier's own request is not a mismatch.
+    let mut mistaken = request("sha-256");
+    mistaken.credential_id = "other".into();
+    let result = verify(mistaken).await;
+    assert!(
+        matches!(result, Err(Error::InvalidInput(_))),
+        "{:?}",
+        result.err()
+    );
 }
 
 #[cfg(feature = "delegate-transaction-data")]

@@ -75,6 +75,7 @@ impl SDJWTHolder {
     /// * `InvalidInput` - If the serialization format is not supported
     /// * `InvalidState` - If the SD JWT data is not valid
     /// * `DeserializationError` - If the SD JWT serialization is not valid
+    /// * `AlgorithmNotAllowed` - If the `alg` of the Issuer-signed JWT is not accepted
     pub async fn new(
         signature_verifier: Box<dyn SDJWTSignatureVerifier>,
         key_binding_signer: Option<Box<dyn SDJWTSigner>>,
@@ -146,6 +147,7 @@ impl SDJWTHolder {
     /// * `InvalidInput` - If the serialization format is not supported
     /// * `InvalidState` - If the SD JWT data is not valid
     /// * `DeserializationError` - If the SD JWT serialization is not valid
+    /// * `AlgorithmNotAllowed` - If the `alg` of the Issuer-signed JWT is not accepted
     pub fn new_unverified(
         sd_jwt_with_disclosures: String,
         serialization_format: SDJWTSerializationFormat,
@@ -760,8 +762,9 @@ impl SDJWTHolder {
                     .transpose()?;
                 let mut chain =
                     self.redelegated_chain(chain, claims_to_disclose, drop_disclosures)?;
+                let n = chain.links.len().saturating_sub(1);
                 if let (Some(last), Some(selected)) = (chain.links.last_mut(), selected) {
-                    if !delegate::link_binds_a_key(last)? {
+                    if !delegate::link_binds_a_key(n, last)? {
                         return Err(Error::InvalidInput(
                             "The last link binds no key (`cnf`), so it cannot be delegated further"
                                 .to_string(),
@@ -981,10 +984,11 @@ impl SDJWTHolder {
             self.selected_alternative,
         )?;
         let mut chain = self.without_disclosures(chain, &self.withheld_disclosures)?;
+        let n = chain.links.len().saturating_sub(1);
         let last = chain.links.last_mut().ok_or_else(no_link)?;
         delegate::narrow_to_digest(last, selected.as_deref())?;
         let key_binding = match (nonce, aud) {
-            (Some(nonce), Some(aud)) if delegate::link_binds_a_key(last)? => {
+            (Some(nonce), Some(aud)) if delegate::link_binds_a_key(n, last)? => {
                 let algorithm = delegate::component_digest_algorithm(&last.payload)?;
                 let sd_hash = delegate::compute_sd_hash(&last.jwt, &last.disclosures, algorithm);
                 Some((nonce, aud, sd_hash))

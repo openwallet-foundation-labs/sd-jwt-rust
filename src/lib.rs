@@ -4,8 +4,8 @@
 
 use crate::error::{Error, SDJWTComponent};
 use crate::utils::{
-    base64_standard_decode, base64_standard_encode, base64url_decode, jwt_payload_decode,
-    now_seconds, numeric_date,
+    base64_standard_decode, base64_standard_encode, base64url_decode, json_object,
+    jwt_payload_decode, now_seconds, numeric_date,
 };
 
 pub use async_trait::async_trait;
@@ -321,7 +321,7 @@ impl SDJWTUnprotectedHeader {
 
 // Define the SDJWTCommon struct to hold common properties.
 impl SDJWTCommon {
-    fn parse_protected_header(jwt: &str) -> Result<ProtectedHeader> {
+    fn parse_protected_header(jwt: &str, component: SDJWTComponent) -> Result<ProtectedHeader> {
         let header_b64 = jwt
             .split(JWT_SEPARATOR)
             .next()
@@ -336,6 +336,9 @@ impl SDJWTCommon {
                 Error::InvalidInput("JWT header is missing the `alg` parameter".to_string())
             })?
             .to_owned();
+        if let Some(reason) = crypto_provider::unacceptable_alg(&alg) {
+            return Err(Error::AlgorithmNotAllowed { component, reason });
+        }
         // RFC 7515 §5.2 step 5: every `crit` extension must be understood, and
         // this library implements none.
         if header.get(CRIT_KEY).is_some() {
@@ -344,7 +347,7 @@ impl SDJWTCommon {
             ));
         }
         let typ = header.get("typ").and_then(Value::as_str).map(str::to_owned);
-        // `ProtectedHeader::new` rejects an unacceptable `alg` — the same
+        // `ProtectedHeader::new` rejects an unacceptable `alg` too — the
         // chokepoint the minting side passes through.
         let mut protected = ProtectedHeader::new(alg, typ)?;
         protected.kid = header.get("kid").and_then(Value::as_str).map(str::to_owned);
@@ -396,7 +399,7 @@ impl SDJWTCommon {
         jwt: &str,
         unprotected_kid: Option<&str>,
     ) -> Result<SDJWTKeyRequest> {
-        let header = Self::parse_protected_header(jwt)?;
+        let header = Self::parse_protected_header(jwt, SDJWTComponent::IssuerJwt)?;
         let iss = self
             .unverified_input_sd_jwt_payload
             .as_ref()
@@ -430,16 +433,7 @@ impl SDJWTCommon {
         signature_verifier: &dyn SDJWTSignatureVerifier,
     ) -> Result<Map<String, Value>> {
         let allowed = signature_verifier.allowed_algs(request.role)?;
-        if !allowed.iter().any(|alg| alg == &request.alg) {
-            return Err(Error::InvalidInput(format!(
-                "JWT `alg` \"{}\" is not an allowed verification algorithm for the {}",
-                request.alg,
-                match request.role {
-                    SDJWTSignatureRole::IssuerJwt => "Issuer-signed JWT",
-                    SDJWTSignatureRole::KeyBindingJwt => "Key Binding JWT",
-                },
-            )));
-        }
+        Self::check_allowed_alg(&request.alg, &allowed, request.role.into())?;
         let (protected, payload, signature) = Self::split_jwt(jwt)?;
         let message = format!("{protected}.{payload}");
         let signature = base64url_decode(&signature)?;
@@ -447,6 +441,16 @@ impl SDJWTCommon {
             .verify(message.as_bytes(), &signature, request)
             .await?;
         jwt_payload_decode(&payload)
+    }
+
+    fn check_allowed_alg(alg: &str, allowed: &[String], component: SDJWTComponent) -> Result<()> {
+        if allowed.iter().any(|allowed| allowed == alg) {
+            return Ok(());
+        }
+        Err(Error::AlgorithmNotAllowed {
+            component,
+            reason: format!("JWT `alg` {alg:?} is not an allowed verification algorithm"),
+        })
     }
 
     /// Verifies the Issuer signatures under `signature_policy` and returns the claims.
@@ -569,19 +573,15 @@ impl SDJWTCommon {
         self.hash_to_decoded_disclosure = HashMap::new();
         self.hash_to_disclosure = HashMap::new();
 
-        for disclosure in &self.input_disclosures {
+        for (index, disclosure) in self.input_disclosures.iter().enumerate() {
             let decoded_disclosure = base64url_decode(disclosure).map_err(|err| {
                 Error::InvalidDisclosure(format!(
-                    "Error decoding disclosure {}: {}",
-                    disclosure, err
+                    "Disclosure {index} is not valid base64url: {err}"
                 ))
             })?;
             let decoded_disclosure: Value =
                 serde_json::from_slice(&decoded_disclosure).map_err(|err| {
-                    Error::InvalidDisclosure(format!(
-                        "Error parsing disclosure {}: {}",
-                        disclosure, err
-                    ))
+                    Error::InvalidDisclosure(format!("Disclosure {index} is not valid JSON: {err}"))
                 })?;
 
             let hash = self.digest_algorithm.base64_hash(disclosure.as_bytes());
@@ -642,7 +642,7 @@ impl SDJWTCommon {
         let sd_jwt = parts.next().ok_or(Error::IndexOutOfBounds {
             idx: 0,
             length: parts.len(),
-            msg: format!("Invalid SD-JWT: {}", sd_jwt_with_disclosures),
+            msg: "Invalid SD-JWT".to_string(),
         })?;
         let trailing = parts.next_back().unwrap_or("");
         self.unverified_input_key_binding_jwt = if trailing.is_empty() {
@@ -658,10 +658,7 @@ impl SDJWTCommon {
         let jwt_body = sd_jwt.next().ok_or(Error::IndexOutOfBounds {
             idx: 1,
             length: 3,
-            msg: format!(
-                "Invalid JWT: Cannot extract JWT payload: {}",
-                self.unverified_sd_jwt.to_owned().unwrap_or("".to_string())
-            ),
+            msg: "Invalid JWT: Cannot extract JWT payload".to_string(),
         })?;
         self.unverified_input_sd_jwt_payload = Some(jwt_payload_decode(jwt_body)?);
         let (protected, _, signature) =
@@ -711,8 +708,7 @@ impl SDJWTCommon {
     }
 
     fn parse_json_object(sd_jwt_with_disclosures: &str) -> Result<Map<String, Value>> {
-        serde_json::from_str(sd_jwt_with_disclosures)
-            .map_err(|e| Error::DeserializationError(e.to_string()))
+        json_object(sd_jwt_with_disclosures, "JWS JSON SD-JWT")
     }
 
     fn take_json_payload(parsed: &mut Map<String, Value>) -> Result<String> {
@@ -739,8 +735,12 @@ impl SDJWTCommon {
             .enumerate()
             .map(|(index, signature)| {
                 Self::check_signature_headers(index, &signature)?;
-                serde_json::from_value::<SDJWTGeneralJsonSignature>(signature)
-                    .map_err(|e| Error::DeserializationError(e.to_string()))
+                // serde_json's error would repeat a value of the wrong type, such as a Disclosure.
+                serde_json::from_value::<SDJWTGeneralJsonSignature>(signature).map_err(|_| {
+                    Error::DeserializationError(format!(
+                        "Signature {index} must contain a string `signature`; in its `header`, `disclosures` must be an array of strings, `kb_jwt` and `kid` strings"
+                    ))
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         // RFC 9901 §8.3: the Disclosures and the optional KB-JWT live in the
@@ -847,7 +847,8 @@ impl SDJWTCommon {
         let parts: Vec<&str> = jwt.split('.').collect();
         let [protected, payload, signature] = parts.as_slice() else {
             return Err(Error::InvalidState(format!(
-                "Invalid signed JWT, expected three parts: {jwt}"
+                "Invalid signed JWT, expected three parts, found {}",
+                parts.len()
             )));
         };
         Ok((

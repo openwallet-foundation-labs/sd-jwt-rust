@@ -2,6 +2,8 @@
 // https://www.dsr-corporation.com
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::crypto_provider::SDJWTSignatureRole;
+
 pub type Result<T> = ::core::result::Result<T, Error>;
 
 /// The JWT an [Error] is about.
@@ -20,6 +22,16 @@ pub enum SDJWTComponent {
     ChainLink(usize),
 }
 
+/// The component whose signature an [SDJWTSignatureVerifier](crate::SDJWTSignatureVerifier) checks.
+impl From<SDJWTSignatureRole> for SDJWTComponent {
+    fn from(role: SDJWTSignatureRole) -> Self {
+        match role {
+            SDJWTSignatureRole::IssuerJwt => Self::IssuerJwt,
+            SDJWTSignatureRole::KeyBindingJwt => Self::KeyBindingJwt,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error, strum::IntoStaticStr)]
 #[non_exhaustive]
 pub enum Error {
@@ -32,10 +44,10 @@ pub enum Error {
     #[error("data field is not expected: {0}")]
     DataFieldMismatch(String),
 
-    #[error("Digest {0} appears multiple times")]
+    #[error("Digest {0:?} appears multiple times")]
     DuplicateDigestError(String),
 
-    #[error("Key {0} appears multiple times")]
+    #[error("Key {0:?} appears multiple times")]
     DuplicateKeyError(String),
 
     #[error("invalid disclosure: {0}")]
@@ -89,8 +101,20 @@ pub enum Error {
     #[error("{0}")]
     KeyBindingNotFresh(String),
 
-    #[error("signature verification failed")]
-    SignatureVerificationFailed,
+    /// `sd_hash` of the KB-JWT is missing, or is not the hash of the presented SD-JWT.
+    #[error("Invalid `sd_hash` in KB-JWT")]
+    InvalidSdHash,
+
+    /// The JWT's `alg` is not accepted; holds the reason.
+    #[error("{component}: {reason}")]
+    AlgorithmNotAllowed {
+        component: SDJWTComponent,
+        reason: String,
+    },
+
+    /// The signature of the Issuer-signed JWT or the KB-JWT does not verify.
+    #[error("signature verification failed for {0}")]
+    SignatureVerificationFailed(SDJWTComponent),
 
     #[cfg(feature = "delegate")]
     #[error("malformed delegation chain: {0}")]
@@ -121,16 +145,21 @@ pub enum Error {
     InvalidDelegatePayload(String),
 
     #[cfg(feature = "delegate")]
-    #[error("token lifetime invalid: {component} has expired (exp={exp})")]
+    #[error("token lifetime invalid: {component} has expired")]
     ChainExpired { component: SDJWTComponent, exp: f64 },
 
     #[cfg(feature = "delegate")]
-    #[error("token lifetime invalid: {component} is not yet valid (nbf={nbf})")]
+    #[error("token lifetime invalid: {component} is not yet valid")]
     ChainNotYetValid { component: SDJWTComponent, nbf: f64 },
 
     #[cfg(feature = "delegate")]
     #[error("delegation chain depth {0} exceeds configured limit")]
     ChainDepthLimitExceeded(usize),
+
+    /// A valid delegation chain does not answer the requested transactions; holds the reason.
+    #[cfg(feature = "delegate-transaction-data")]
+    #[error("delegation does not match the requested transactions: {0}")]
+    TransactionMismatch(String),
 
     #[error("{0}")]
     Unspecified(String),
@@ -174,14 +203,14 @@ mod tests {
                     component,
                     exp: 1.5,
                 },
-                "token lifetime invalid: chain link 3 has expired (exp=1.5)",
+                "token lifetime invalid: chain link 3 has expired",
             ),
             (
                 Error::ChainNotYetValid {
                     component,
                     nbf: 2.0,
                 },
-                "token lifetime invalid: chain link 3 is not yet valid (nbf=2)",
+                "token lifetime invalid: chain link 3 is not yet valid",
             ),
         ] {
             assert_eq!(error.to_string(), message);

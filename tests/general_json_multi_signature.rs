@@ -15,7 +15,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey};
-use sd_jwt_rs::error::Error;
+use sd_jwt_rs::error::{Error, SDJWTComponent};
 use sd_jwt_rs::issuer::ClaimsForSelectiveDisclosureStrategy;
 use sd_jwt_rs::{
     KbJwtIatWindow, SDJWTKeyRequest, SDJWTKeyWithAlg, SDJWTSerializationFormat,
@@ -660,7 +660,13 @@ async fn single_signature_errors_unchanged() {
         SDJWTSerializationFormat::Compact,
     )
     .await;
-    assert!(matches!(result, Err(Error::InvalidInput(_))));
+    assert!(matches!(
+        result,
+        Err(Error::AlgorithmNotAllowed {
+            component: SDJWTComponent::IssuerJwt,
+            ..
+        })
+    ));
     assert_err_contains(result, "not an allowed verification algorithm");
 
     // A protected header that is not a JSON object lacks `alg`.

@@ -39,7 +39,7 @@ pub trait SDJWTSignatureVerifier: MaybeSend + MaybeSync {
     /// See [crate::SDJWTSignatureVerifier::allowed_algs].
     fn allowed_algs(&self, role: SDJWTSignatureRole) -> Result<Vec<String>>;
     /// Verify `signature` over `message` for the signer `request` describes.
-    /// Return [Error::SignatureVerificationFailed] when the signature does not verify.
+    /// Return [Error::SignatureVerificationFailed] with `request.role.into()` when the signature does not verify.
     fn verify(&self, message: &[u8], signature: &[u8], request: &SDJWTKeyRequest) -> Result<()>;
 }
 
