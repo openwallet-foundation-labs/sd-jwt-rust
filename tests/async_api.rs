@@ -14,10 +14,10 @@ use base64::Engine;
 use jsonwebtoken::{DecodingKey, EncodingKey};
 use pollster::block_on;
 use rstest::rstest;
-use sd_jwt_rs::error::{Error, Result};
+use sd_jwt_rs::error::{Error, Result, SDJWTComponent};
 use sd_jwt_rs::issuer::ClaimsForSelectiveDisclosureStrategy;
 use sd_jwt_rs::{
-    async_trait, SDJWTHolder, SDJWTIssuer, SDJWTKeyRequest, SDJWTKeyWithAlg,
+    async_trait, KbJwtIatWindow, SDJWTHolder, SDJWTIssuer, SDJWTKeyRequest, SDJWTKeyWithAlg,
     SDJWTSerializationFormat, SDJWTSignaturePolicy, SDJWTSignatureRole, SDJWTSignatureVerifier,
     SDJWTSignatureVerifierBuiltin, SDJWTSigner, SDJWTSignerBuiltin, SDJWTSignerHeader,
     SDJWTVerifier, SDJWTVerifierOptions, DEFAULT_SIGNING_ALG,
@@ -28,6 +28,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 mod utils;
 
@@ -511,6 +512,183 @@ fn verifier_any_combines_the_reasons_when_all_fail() {
     assert_eq!(offered, 2);
 }
 
+/// The error for a presentation with Key Binding when `aud` and `nonce` are expected.
+fn error_expecting(aud: &str, nonce: &str) -> Error {
+    block_on(SDJWTVerifier::new(
+        Box::new(builtin_verifier(&[K1])),
+        presented_by_k1(COMPACT),
+        Some(aud.to_owned()),
+        Some(nonce.to_owned()),
+        COMPACT,
+    ))
+    .err()
+    .expect("the Verifier rejects it")
+}
+
+#[test]
+fn wrong_nonce_has_its_own_error() {
+    let error = error_expecting(AUD, "other");
+
+    assert!(
+        matches!(&error, Error::InvalidNonce(SDJWTComponent::KeyBindingJwt)),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn wrong_audience_has_its_own_error() {
+    let error = error_expecting("https://other.example", NONCE);
+
+    assert!(
+        matches!(
+            &error,
+            Error::InvalidAudience(SDJWTComponent::KeyBindingJwt)
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn missing_kb_jwt_has_its_own_error() {
+    let presentation = block_on(present(issued_by_k1(COMPACT), &[K1], COMPACT, false)).unwrap();
+
+    let error = block_on(verify(
+        Box::new(builtin_verifier(&[K1])),
+        presentation,
+        COMPACT,
+        Default::default(),
+    ))
+    .unwrap_err();
+
+    assert!(matches!(error, Error::MissingKeyBinding), "{error:?}");
+}
+
+/// The error when Key Binding is expected of an SD-JWT that binds no Holder key.
+fn error_without_holder_key(key_binding: bool) -> Error {
+    block_on(async {
+        let sd_jwt = SDJWTIssuer::new(Box::new(builtin_signer(ISSUER_KEY, Some(K1))))
+            .issue_sd_jwt(
+                claims(),
+                ClaimsForSelectiveDisclosureStrategy::TopLevel,
+                None,
+                false,
+                COMPACT,
+            )
+            .await
+            .unwrap();
+        let presentation = present(sd_jwt, &[K1], COMPACT, key_binding).await.unwrap();
+        // With Key Binding, a KB-JWT follows the last `~`.
+        assert_eq!(!presentation.ends_with('~'), key_binding);
+        let verifier = Box::new(builtin_verifier(&[K1]));
+        verify(verifier, presentation, COMPACT, Default::default()).await
+    })
+    .unwrap_err()
+}
+
+#[test]
+fn missing_kb_jwt_is_reported_before_a_missing_holder_key() {
+    let error = error_without_holder_key(false);
+
+    assert!(matches!(error, Error::MissingKeyBinding), "{error:?}");
+}
+
+#[test]
+fn kb_jwt_without_a_holder_key_is_key_not_found() {
+    let error = error_without_holder_key(true);
+
+    assert!(matches!(error, Error::KeyNotFound(_)), "{error:?}");
+}
+
+#[test]
+fn stale_kb_jwt_has_its_own_error() {
+    let presentation = presented_by_k1(COMPACT);
+    let window = KbJwtIatWindow::new(Duration::ZERO, Duration::from_secs(60));
+    std::thread::sleep(Duration::from_millis(1100));
+
+    let error = block_on(verify(
+        Box::new(builtin_verifier(&[K1])),
+        presentation,
+        COMPACT,
+        SDJWTVerifierOptions::default().with_kb_iat_window(window),
+    ))
+    .unwrap_err();
+
+    assert!(matches!(error, Error::KeyBindingNotFresh(_)), "{error:?}");
+}
+
+#[test]
+fn missing_required_claim_has_its_own_error() {
+    let error = block_on(verify(
+        Box::new(builtin_verifier(&[K1])),
+        presented_by_k1(COMPACT),
+        COMPACT,
+        SDJWTVerifierOptions::default().with_required_claims(&["vct"]),
+    ))
+    .unwrap_err();
+
+    assert!(
+        matches!(&error, Error::MissingRequiredClaim(c) if c == "vct"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn wrong_issuer_key_has_its_own_error() {
+    let wrong_issuer_key = SDJWTSignatureVerifierBuiltin::new(ALGS, Some(ALGS))
+        .with_issuer_verifying_key(SDJWTKeyWithAlg::new(
+            DecodingKey::from_ec_pem(ISSUER_PUBLIC_KEY_2.as_bytes()).unwrap(),
+            DEFAULT_SIGNING_ALG,
+        ))
+        .unwrap();
+
+    let error = block_on(verify(
+        Box::new(wrong_issuer_key),
+        presented_by_k1(COMPACT),
+        COMPACT,
+        Default::default(),
+    ))
+    .unwrap_err();
+
+    assert!(
+        matches!(error, Error::SignatureVerificationFailed),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn expired_and_not_yet_valid_have_their_own_errors() {
+    let error_for = |claims: Value| {
+        block_on(async {
+            let sd_jwt = SDJWTIssuer::new(Box::new(builtin_signer(ISSUER_KEY, Some(K1))))
+                .issue_sd_jwt(
+                    claims,
+                    ClaimsForSelectiveDisclosureStrategy::NoSDClaims,
+                    None,
+                    false,
+                    COMPACT,
+                )
+                .await
+                .unwrap();
+            let verifier = Box::new(builtin_verifier(&[K1]));
+            SDJWTVerifier::new(verifier, sd_jwt, None, None, COMPACT).await
+        })
+        .err()
+        .expect("the Verifier rejects it")
+    };
+
+    let expired = error_for(json!({"iss": "https://issuer.example.com", "exp": 1}));
+    assert!(
+        matches!(&expired, Error::Expired(SDJWTComponent::IssuerJwt)),
+        "{expired:?}"
+    );
+    // 2100-01-01.
+    let early = error_for(json!({"iss": "https://issuer.example.com", "nbf": 4102444800u64}));
+    assert!(
+        matches!(&early, Error::NotYetValid(SDJWTComponent::IssuerJwt)),
+        "{early:?}"
+    );
+}
+
 #[test]
 fn api_types_are_send_and_sync() {
     fn assert_send_sync<T: ?Sized + Send + Sync>() {}
@@ -587,6 +765,125 @@ fn holder_requires_a_kb_signer_for_key_binding() {
     let result = block_on(present_with_kb_signer(None));
 
     assert_err_contains(result, "Key Binding requires a Key Binding signer");
+}
+
+fn extra_kb_claims() -> Map<String, Value> {
+    json!({"transaction_data_hashes": ["fk3"], "transaction_data_hashes_alg": "sha-256"})
+        .as_object()
+        .unwrap()
+        .clone()
+}
+
+async fn holder_with_kb_signer(signer: Box<dyn SDJWTSigner>) -> SDJWTHolder {
+    SDJWTHolder::new(
+        Box::new(builtin_verifier(&[K1])),
+        Some(signer),
+        issued_by_k1(COMPACT),
+        COMPACT,
+    )
+    .await
+    .unwrap()
+}
+
+/// Presents `given_name` with `kb_claims` in the Key Binding JWT.
+async fn present_with_kb_claims(
+    holder: &mut SDJWTHolder,
+    kb_claims: Map<String, Value>,
+) -> Result<String> {
+    holder
+        .create_presentation_with_kb_claims(
+            given_name_only(),
+            NONCE.to_owned(),
+            AUD.to_owned(),
+            kb_claims,
+        )
+        .await
+}
+
+/// The Key Binding JWT's claims that a Verifier returns, expecting Key Binding if asked.
+async fn verified_kb_claims(presentation: String, key_binding: bool) -> Option<Map<String, Value>> {
+    SDJWTVerifier::new(
+        Box::new(builtin_verifier(&[K1])),
+        presentation,
+        key_binding.then(|| AUD.to_owned()),
+        key_binding.then(|| NONCE.to_owned()),
+        COMPACT,
+    )
+    .await
+    .unwrap()
+    .key_binding_claims
+}
+
+#[test]
+fn extra_kb_claims_arrive_verified() {
+    let claims = block_on(async {
+        let mut holder = holder_with_kb_signer(Box::new(builtin_signer(HOLDER_KEY, None))).await;
+        let presentation = present_with_kb_claims(&mut holder, extra_kb_claims())
+            .await
+            .unwrap();
+        verified_kb_claims(presentation, true).await
+    })
+    .unwrap();
+
+    assert_eq!(claims["transaction_data_hashes"], json!(["fk3"]));
+    assert_eq!(claims["transaction_data_hashes_alg"], "sha-256");
+    assert_eq!(claims["aud"], AUD);
+    assert_eq!(claims["nonce"], NONCE);
+}
+
+#[rstest]
+fn reserved_kb_claims_are_refused(#[values("iat", "aud", "nonce", "sd_hash")] name: &str) {
+    let mut kb_claims = extra_kb_claims();
+    kb_claims.insert(name.to_owned(), json!("x"));
+
+    let result = block_on(async {
+        // The signer fails, so the name is refused before anything is signed.
+        let mut holder = holder_with_kb_signer(Box::new(FailingSigner)).await;
+        present_with_kb_claims(&mut holder, kb_claims).await
+    });
+
+    assert!(
+        matches!(&result, Err(Error::InvalidInput(m)) if m.contains(name)),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn extra_kb_claims_do_not_carry_over() {
+    let claims = block_on(async {
+        let mut holder = holder_with_kb_signer(Box::new(builtin_signer(HOLDER_KEY, None))).await;
+        present_with_kb_claims(&mut holder, extra_kb_claims())
+            .await
+            .unwrap();
+        let second = holder
+            .create_presentation(
+                given_name_only(),
+                Some(NONCE.to_owned()),
+                Some(AUD.to_owned()),
+            )
+            .await
+            .unwrap();
+        verified_kb_claims(second, true).await
+    })
+    .unwrap();
+
+    assert_eq!(claims["nonce"], NONCE);
+    assert!(!claims.contains_key("transaction_data_hashes"));
+}
+
+#[test]
+fn unverified_kb_jwt_returns_no_claims() {
+    let claims = block_on(async {
+        let mut holder = holder_with_kb_signer(Box::new(builtin_signer(HOLDER_KEY, None))).await;
+        let presentation = present_with_kb_claims(&mut holder, extra_kb_claims())
+            .await
+            .unwrap();
+        // The KB-JWT is there; the Verifier just does not expect it.
+        assert!(!presentation.ends_with('~'));
+        verified_kb_claims(presentation, false).await
+    });
+
+    assert_eq!(claims, None);
 }
 
 #[test]

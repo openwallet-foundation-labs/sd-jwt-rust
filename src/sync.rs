@@ -39,6 +39,7 @@ pub trait SDJWTSignatureVerifier: MaybeSend + MaybeSync {
     /// See [crate::SDJWTSignatureVerifier::allowed_algs].
     fn allowed_algs(&self, role: SDJWTSignatureRole) -> Result<Vec<String>>;
     /// Verify `signature` over `message` for the signer `request` describes.
+    /// Return [Error::SignatureVerificationFailed] when the signature does not verify.
     fn verify(&self, message: &[u8], signature: &[u8], request: &SDJWTKeyRequest) -> Result<()>;
 }
 
@@ -251,6 +252,22 @@ impl SDJWTHolder {
     ) -> Result<String> {
         run_ready(self.0.create_presentation(claims_to_disclose, nonce, aud))?
     }
+
+    /// See [crate::SDJWTHolder::create_presentation_with_kb_claims].
+    pub fn create_presentation_with_kb_claims(
+        &mut self,
+        claims_to_disclose: Map<String, Value>,
+        nonce: String,
+        aud: String,
+        kb_claims: Map<String, Value>,
+    ) -> Result<String> {
+        run_ready(self.0.create_presentation_with_kb_claims(
+            claims_to_disclose,
+            nonce,
+            aud,
+            kb_claims,
+        ))?
+    }
 }
 
 #[cfg(feature = "delegate")]
@@ -333,6 +350,8 @@ pub struct SDJWTVerifier {
     /// See [crate::SDJWTVerifier::delegation].
     #[cfg(feature = "delegate")]
     pub delegation: Option<crate::SDJWTVerifiedDelegation>,
+    /// See [crate::SDJWTVerifier::key_binding_claims].
+    pub key_binding_claims: Option<Map<String, Value>>,
 }
 
 impl SDJWTVerifier {
@@ -341,6 +360,7 @@ impl SDJWTVerifier {
             verified_claims: inner.verified_claims,
             #[cfg(feature = "delegate")]
             delegation: inner.delegation,
+            key_binding_claims: inner.key_binding_claims,
         }
     }
 }

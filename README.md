@@ -195,6 +195,26 @@ The Verifier does not check an `aud` in the Issuer-signed JWT, because
 `expected_aud` applies only to the Key Binding JWT. If your Issuers set `aud`,
 compare `verified_claims["aud"]` with your own identifier.
 
+### Verification errors
+
+A Verifier reports these failures with their own `Error` variants. The
+`component` is an `SDJWTComponent`: `IssuerJwt`, `KeyBindingJwt` (the KB-JWT)
+or, for a received delegation chain, `ChainLink(n)`, counted from 0:
+
+| Variant | Returned when |
+|---|---|
+| `Expired(component)` | `exp` of the Issuer-signed JWT or the KB-JWT is in the past |
+| `NotYetValid(component)` | `nbf` of the Issuer-signed JWT or the KB-JWT is in the future |
+| `InvalidAudience(component)` | `aud` of the KB-JWT, or of the last link of a received chain, is not the expected one |
+| `InvalidNonce(component)` | `nonce` of the KB-JWT, or of the last link of a received chain, is not the expected one |
+| `MissingRequiredClaim(claim)` | A claim named in `with_required_claims` is absent, or its Disclosure was withheld |
+| `MissingKeyBinding` | Key Binding is expected, but the presentation has no KB-JWT |
+| `KeyBindingNotFresh(reason)` | `iat` of the KB-JWT is outside the accepted window |
+| `SignatureVerificationFailed` | The signature of the Issuer-signed JWT or the KB-JWT does not verify; a custom signature verifier should return it too. Several failing Issuer signatures under `SDJWTSignaturePolicy::Any` give one `InvalidInput`, see [Multiple Issuer signatures](#multiple-issuer-signatures) |
+
+Other failures are `InvalidInput` or a more specific variant, and the links of a
+delegation chain have their own `Chain...` variants, such as `ChainExpired`.
+
 ### Claims that are always disclosed
 
 RFC 9901 §9.7 requires that content critical to an SD-JWT's validity is not
@@ -223,6 +243,28 @@ let claims_to_disclose = json!({"given_name": true, "nickname": "optional"});
 For an array claim, give one entry per element, such as
 `{"nationalities": [false, true]}` to disclose only the second. Positions refer
 to the array as a Verifier sees it, so decoy digests are not counted.
+
+### Extra claims in the Key Binding JWT
+
+`SDJWTHolder::create_presentation_with_kb_claims` adds claims to the Key
+Binding JWT, for example the hashes of OpenID4VP `transaction_data`:
+
+```rust
+let kb_claims = json!({"transaction_data_hashes": [hash], "transaction_data_hashes_alg": "sha-256"});
+let presentation = holder.create_presentation_with_kb_claims(
+    claims_to_disclose, nonce, aud, kb_claims.as_object().unwrap().clone(),
+).await?;
+```
+
+The library sets `iat`, `aud`, `nonce` and `sd_hash` itself, so an extra claim
+with one of these names is an `Error::InvalidInput`. RFC 9901 §4.3 advises
+against extra claims without a compelling reason, as they may harm
+interoperability.
+
+After verifying a Key Binding JWT, the Verifier has all its claims in
+`key_binding_claims`, which is `None` if none was verified. The library does not
+interpret the extra ones: compare their values, such as
+`transaction_data_hashes`, with your own request.
 
 ### Synchronous API
 
@@ -334,9 +376,17 @@ What each Delegate Holder was delegated is in `delegation.delegate_payloads`,
 one entry per link, and is never merged into `verified_claims`, because a
 Delegate Payload is written by a Holder, not by the Issuer.
 `delegation.cnfs` has one entry per link, aligned with `delegate_payloads`:
-the key(s) that link binds, empty for a last link of type `kb+sd-jwt`. The
-final KB-JWT is verified only when `expected_aud` and `expected_nonce` are
-given; without them it must only be well-formed.
+the key(s) that link binds, empty for a last link of type `kb+sd-jwt`.
+`delegation.link_claims`, aligned in the same way, has the link's own claims,
+such as `aud`, `nonce` and `iat`. The `delegate_payload` in it holds digests, not
+payloads, unless the link carries its single payload inline.
+The library compares only the last link's `aud` and `nonce`, and only in
+`verify_delegation`, when the expected values are given, and in
+`verify_delegation_from_transaction_data`. `new` and `new_with_options` compare
+no link's; do that yourself.
+The final KB-JWT is verified only when `expected_aud` and `expected_nonce` are
+given; without them it must only be well-formed. Its claims are in
+`key_binding_claims`, not in `link_claims`.
 
 **Security notes.**
 

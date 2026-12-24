@@ -17,7 +17,7 @@ use base64::Engine;
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey};
 use rstest::rstest;
-use sd_jwt_rs::error::{Error, Result};
+use sd_jwt_rs::error::{Error, Result, SDJWTComponent};
 use sd_jwt_rs::issuer::ClaimsForSelectiveDisclosureStrategy;
 use sd_jwt_rs::{
     async_trait, ChainBindingMode, SDJWTDigestAlgorithm, SDJWTHolder, SDJWTIssuer, SDJWTKeyRequest,
@@ -449,7 +449,11 @@ async fn delegate_payload_appears_in_delegate_payloads() {
         SDJWTVerifierOptions::default(),
     )
     .await;
-    assert_input_error(result, "signature verification failed");
+    assert!(
+        matches!(result, Err(Error::SignatureVerificationFailed)),
+        "{:?}",
+        result.err()
+    );
 }
 
 #[pollster::test]
@@ -523,7 +527,7 @@ async fn final_kb_jwt_signed_by_the_wrong_key_is_rejected() {
     let presentation = present(chain.clone(), ISSUER_KEY, 0).await;
     let result = verify_kb(presentation).await;
     assert!(
-        matches!(&result, Err(Error::InvalidInput(msg)) if msg.contains("signature")),
+        matches!(result, Err(Error::SignatureVerificationFailed)),
         "{:?}",
         result.err()
     );
@@ -540,7 +544,7 @@ async fn final_kb_jwt_is_not_verified_against_the_issuers_cnf() {
     let presentation = present(chain, HOLDER_KEY, 0).await;
     let result = verify_kb(presentation).await;
     assert!(
-        matches!(&result, Err(Error::InvalidInput(msg)) if msg.contains("signature")),
+        matches!(result, Err(Error::SignatureVerificationFailed)),
         "{:?}",
         result.err()
     );
@@ -785,7 +789,7 @@ async fn expired_delegate_payload_is_rejected() {
     let chain = delegate_with_lifetime(json!({"exp": PAST_EXP})).await;
     let result = verify(chain).await;
     assert!(
-        matches!(&result, Err(Error::ChainExpired { exp, .. }) if *exp == PAST_EXP as f64),
+        matches!(&result, Err(Error::ChainExpired { component: SDJWTComponent::ChainLink(0), exp }) if *exp == PAST_EXP as f64),
         "{:?}",
         result.err()
     );
@@ -796,7 +800,7 @@ async fn not_yet_valid_delegate_payload_is_rejected() {
     let chain = delegate_with_lifetime(json!({"nbf": FUTURE_NBF})).await;
     let result = verify(chain).await;
     assert!(
-        matches!(&result, Err(Error::ChainNotYetValid { nbf, .. }) if *nbf == FUTURE_NBF as f64),
+        matches!(&result, Err(Error::ChainNotYetValid { component: SDJWTComponent::ChainLink(0), nbf }) if *nbf == FUTURE_NBF as f64),
         "{:?}",
         result.err()
     );
@@ -865,7 +869,11 @@ async fn key_binding_expected_without_final_kb_jwt_is_rejected() {
     for payloads in [vec![bound_payload("a")], vec![terminal_payload("a")]] {
         let chain = first_hop(payloads, ChainBindingMode::SdHash).await;
         let result = verify_kb(chain).await;
-        assert_input_error(result, "no final KB-JWT");
+        assert!(
+            matches!(result, Err(Error::MissingKeyBinding)),
+            "{:?}",
+            result.err()
+        );
     }
 }
 
@@ -962,7 +970,12 @@ async fn cnf_on_a_terminal_typ_binds_no_key() {
         assert_eq!(last_payload(&verifier), &as_map(bound_payload("a")));
         assert_eq!(cnfs(&verifier), &vec![Vec::<Jwk>::new()]);
     }
-    assert_input_error(verify_kb(terminal.clone()).await, "Key Binding is expected");
+    let without_kb_jwt = verify_kb(terminal.clone()).await;
+    assert!(
+        matches!(without_kb_jwt, Err(Error::MissingKeyBinding)),
+        "{:?}",
+        without_kb_jwt.err()
+    );
 
     // A KB-JWT signed with that key is still refused.
     let last = segments(&terminal)[1].join("~");
@@ -1207,6 +1220,42 @@ async fn link_without_aud_or_nonce_is_rejected(
 }
 
 #[pollster::test]
+async fn wrong_aud_and_nonce_name_the_last_link() {
+    let chain = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
+    let chain = next_hop(
+        chain,
+        ISSUER_KEY_2,
+        0,
+        vec![terminal_payload("b")],
+        ChainBindingMode::SdHash,
+    )
+    .await;
+    let wrong_aud = verify_delegation(
+        chain.clone(),
+        Some("https://other.example.org"),
+        Some(LINK_NONCE),
+    )
+    .await;
+    assert!(
+        matches!(
+            &wrong_aud,
+            Err(Error::InvalidAudience(SDJWTComponent::ChainLink(1)))
+        ),
+        "{:?}",
+        wrong_aud.err()
+    );
+    let wrong_nonce = verify_delegation(chain, Some(LINK_AUD), Some("other-nonce")).await;
+    assert!(
+        matches!(
+            &wrong_nonce,
+            Err(Error::InvalidNonce(SDJWTComponent::ChainLink(1)))
+        ),
+        "{:?}",
+        wrong_nonce.err()
+    );
+}
+
+#[pollster::test]
 async fn verify_delegation_checks_the_last_links_aud_and_nonce() {
     let chain = first_hop(
         vec![bound_payload("a"), bound_payload("b")],
@@ -1218,18 +1267,31 @@ async fn verify_delegation_checks_the_last_links_aud_and_nonce() {
         .unwrap();
     assert_eq!(delegate_payloads(&received)[0].len(), 2);
 
-    for (aud, nonce, message) in [
-        (
-            Some("https://other.example.org"),
-            Some(LINK_NONCE),
-            "`aud` or `nonce`",
+    let other_aud = Some("https://other.example.org");
+    let wrong_aud = verify_delegation(chain.clone(), other_aud, Some(LINK_NONCE)).await;
+    assert!(
+        matches!(
+            &wrong_aud,
+            Err(Error::InvalidAudience(SDJWTComponent::ChainLink(0)))
         ),
-        (Some(LINK_AUD), Some("other-nonce"), "`aud` or `nonce`"),
-        (Some(LINK_AUD), None, "Either both"),
-        (None, Some(LINK_NONCE), "Either both"),
-    ] {
+        "{:?}",
+        wrong_aud.err()
+    );
+    // The nonce is checked first, so it is the one reported when both are wrong.
+    for aud in [Some(LINK_AUD), other_aud] {
+        let wrong_nonce = verify_delegation(chain.clone(), aud, Some("other-nonce")).await;
+        assert!(
+            matches!(
+                &wrong_nonce,
+                Err(Error::InvalidNonce(SDJWTComponent::ChainLink(0)))
+            ),
+            "{:?}",
+            wrong_nonce.err()
+        );
+    }
+    for (aud, nonce) in [(Some(LINK_AUD), None), (None, Some(LINK_NONCE))] {
         let result = verify_delegation(chain.clone(), aud, nonce).await;
-        assert_input_error(result, message);
+        assert_input_error(result, "Either both");
     }
 }
 
@@ -1893,7 +1955,11 @@ async fn expired_issuer_jwt_with_valid_links_is_rejected() {
     )
     .await;
     let result = verify(hand_built_terminal_chain(&expired)).await;
-    assert_input_error(result, "expired");
+    assert!(
+        matches!(&result, Err(Error::Expired(SDJWTComponent::IssuerJwt))),
+        "{:?}",
+        result.err()
+    );
     let valid = issue_claims(
         SDJWTDigestAlgorithm::Sha256,
         claims(now() + 3600),
@@ -1938,7 +2004,7 @@ async fn expired_link_payload_is_rejected() {
     });
     let result = verify(expired).await;
     assert!(
-        matches!(&result, Err(Error::ChainExpired { exp, .. }) if *exp == PAST_EXP as f64),
+        matches!(&result, Err(Error::ChainExpired { component: SDJWTComponent::ChainLink(0), exp }) if *exp == PAST_EXP as f64),
         "{:?}",
         result.err()
     );
@@ -1952,7 +2018,7 @@ async fn not_yet_valid_link_payload_is_rejected() {
     });
     let result = verify(early).await;
     assert!(
-        matches!(&result, Err(Error::ChainNotYetValid { nbf, .. }) if *nbf == FUTURE_NBF as f64),
+        matches!(&result, Err(Error::ChainNotYetValid { component: SDJWTComponent::ChainLink(0), nbf }) if *nbf == FUTURE_NBF as f64),
         "{:?}",
         result.err()
     );
@@ -2136,6 +2202,32 @@ async fn cnfs_align_with_links() {
         cnfs(&verifier),
         &vec![vec![jwk(jwk_of(ISSUER_PUBLIC_KEY_2))], vec![]]
     );
+}
+
+#[pollster::test]
+async fn verifier_returns_the_claims_of_every_link() {
+    let hop1 = first_hop(vec![bound_payload("d")], ChainBindingMode::SdHash).await;
+    let hop2 = next_hop(
+        hop1,
+        ISSUER_KEY_2,
+        0,
+        vec![terminal_payload("e")],
+        ChainBindingMode::SdHash,
+    )
+    .await;
+    let link_claims = verify(hop2.clone())
+        .await
+        .unwrap()
+        .delegation
+        .unwrap()
+        .link_claims;
+    assert_eq!(link_claims.len(), 2);
+    assert_eq!(link_claims[0]["aud"], LINK_AUD);
+    assert_eq!(link_claims[0]["nonce"], LINK_NONCE);
+    assert!(link_claims.iter().all(|claims| claims["iat"].is_number()));
+    // Each entry is the whole payload of that link's JWT.
+    assert_eq!(link_claims[0], payload(&link_jwt(&hop2, 0)));
+    assert_eq!(link_claims[1], payload(&link_jwt(&hop2, 1)));
 }
 
 // ---- Documented behaviour ----
@@ -2596,7 +2688,16 @@ async fn delegation_transaction_round_trip() {
             SDJWTVerifierOptions::default(),
         )
     };
-    verify(&request).await.unwrap();
+    let link_claims = verify(&request)
+        .await
+        .unwrap()
+        .delegation
+        .unwrap()
+        .link_claims;
+    assert_eq!(
+        link_claims[0]["transaction_data_hashes"],
+        json!([sha384(&encoded)])
+    );
     let mut other = request.clone();
     other.transactions[0] = request.transactions[0].transaction().encode().unwrap();
     assert!(verify(&other).await.is_err());
@@ -2977,7 +3078,12 @@ async fn required_claims_are_the_issuers_in_a_chain() {
     let chain = chain_on_issuer_claims(json!({"vct": "car"}), &[]);
     verify_requiring(chain.clone(), "vct").await.unwrap();
     // `scope` is only in the Delegate Payload.
-    assert_input_error(verify_requiring(chain, "scope").await, "`scope`");
+    let result = verify_requiring(chain, "scope").await;
+    assert!(
+        matches!(&result, Err(Error::MissingRequiredClaim(c)) if c == "scope"),
+        "{:?}",
+        result.err()
+    );
 }
 
 #[pollster::test]
@@ -2992,7 +3098,80 @@ async fn final_kb_jwt_with_an_aud_array_is_rejected() {
         format!("{body}~{kb_jwt}")
     };
     verify_kb(with_aud(json!(AUD))).await.unwrap();
-    assert_input_error(verify_kb(with_aud(json!([AUD]))).await, "audience");
+    let result = verify_kb(with_aud(json!([AUD]))).await;
+    assert!(
+        matches!(
+            &result,
+            Err(Error::InvalidAudience(SDJWTComponent::KeyBindingJwt))
+        ),
+        "{:?}",
+        result.err()
+    );
+}
+
+#[pollster::test]
+async fn expired_final_kb_jwt_is_reported_as_expired() {
+    let chain = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
+    let presentation = present(chain, ISSUER_KEY_2, 0).await;
+    let (body, kb_jwt) = presentation.rsplit_once('~').unwrap();
+    let with_exp = |exp: i64| {
+        let kb_jwt = resign(kb_jwt, ISSUER_KEY_2, |_, claims| {
+            claims.insert("exp".to_owned(), json!(exp));
+        });
+        format!("{body}~{kb_jwt}")
+    };
+    verify_kb(with_exp(now() + 3600)).await.unwrap();
+    let result = verify_kb(with_exp(1)).await;
+    assert!(
+        matches!(&result, Err(Error::Expired(SDJWTComponent::KeyBindingJwt))),
+        "{:?}",
+        result.err()
+    );
+}
+
+/// `chain` presented by the Delegate Holder of `ISSUER_KEY_2` with extra claims in the final KB-JWT.
+async fn present_with_extra_kb_claims(chain: String) -> Result<String> {
+    let extra =
+        json!({"transaction_data_hashes": ["fk3"], "transaction_data_hashes_alg": "sha-256"});
+    holder(chain, Some(ISSUER_KEY_2))
+        .await
+        .create_presentation_with_kb_claims(
+            Map::new(),
+            NONCE.to_owned(),
+            AUD.to_owned(),
+            as_map(extra),
+        )
+        .await
+}
+
+#[pollster::test]
+async fn extra_kb_claims_on_a_chain_arrive_verified() {
+    let chain = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
+    let presentation = present_with_extra_kb_claims(chain).await.unwrap();
+
+    let verified = verify_kb(presentation).await.unwrap();
+
+    let claims = verified.key_binding_claims.unwrap();
+    assert_eq!(claims["transaction_data_hashes"], json!(["fk3"]));
+    assert_eq!(claims["transaction_data_hashes_alg"], "sha-256");
+    assert_eq!(claims["aud"], AUD);
+    assert_eq!(claims["nonce"], NONCE);
+    // The KB-JWT is not a link.
+    let link_claims = verified.delegation.unwrap().link_claims;
+    assert_eq!(link_claims.len(), 1);
+    assert!(!link_claims[0].contains_key("transaction_data_hashes"));
+}
+
+#[pollster::test]
+async fn extra_kb_claims_need_a_bound_key() {
+    let chain = first_hop(vec![terminal_payload("a")], ChainBindingMode::SdHash).await;
+
+    let result = present_with_extra_kb_claims(chain).await;
+
+    assert!(
+        matches!(&result, Err(Error::InvalidInput(m)) if m.contains("binds no key")),
+        "{result:?}"
+    );
 }
 
 /// A terminal chain whose Delegate Payload nests `count` Disclosures, each 60 arrays deep.

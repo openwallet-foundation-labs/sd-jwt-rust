@@ -2,8 +2,7 @@
 // https://www.dsr-corporation.com
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::error::Error;
-use crate::error::Result;
+use crate::error::{Error, Result, SDJWTComponent};
 use crate::{SDJWTSerializationFormat, SDJWTSignaturePolicy};
 use serde_json::{Map, Value};
 use std::ops::Add;
@@ -112,13 +111,13 @@ impl SDJWTVerifierOptions {
 fn check_kb_jwt_iat(iat: f64, now: u64, window: &KbJwtIatWindow) -> Result<()> {
     let latest = now.saturating_add(window.max_future_skew.as_secs());
     if iat > latest as f64 {
-        return Err(Error::InvalidInput(
+        return Err(Error::KeyBindingNotFresh(
             "Key Binding JWT `iat` is in the future".to_string(),
         ));
     }
     let earliest = now.saturating_sub(window.max_age.as_secs());
     if iat < earliest as f64 {
-        return Err(Error::InvalidInput(
+        return Err(Error::KeyBindingNotFresh(
             "Key Binding JWT `iat` is too old".to_string(),
         ));
     }
@@ -146,6 +145,8 @@ pub struct SDJWTVerifiedDelegation {
     pub delegate_payloads: Vec<Vec<Map<String, Value>>>,
     /// One entry per link, aligned with `delegate_payloads`: the key(s) its resolved alternative(s) bind, empty for a link of `typ` `kb+sd-jwt`, even if it has `cnf`.
     pub cnfs: Vec<Vec<Jwk>>,
+    /// One entry per link, aligned with `delegate_payloads`: the verified payload of the link's JWT; `aud` and `nonce` are compared only for the last link of a received chain, and only if expected values were given.
+    pub link_claims: Vec<Map<String, Value>>,
 }
 
 pub struct SDJWTVerifier {
@@ -158,6 +159,8 @@ pub struct SDJWTVerifier {
     /// The verified chain when the input was a Delegate SD-JWT, `None` otherwise.
     #[cfg(feature = "delegate")]
     pub delegation: Option<SDJWTVerifiedDelegation>,
+    /// Every claim of the verified Key Binding JWT, `None` if none was verified.
+    pub key_binding_claims: Option<Map<String, Value>>,
 
     signature_verifier: Box<dyn SDJWTSignatureVerifier>,
 }
@@ -392,6 +395,7 @@ impl SDJWTVerifier {
             verified_claims: Value::Null,
             #[cfg(feature = "delegate")]
             delegation: None,
+            key_binding_claims: None,
         };
         verifier.sd_jwt_engine.parse_sd_jwt(input)?;
         Ok(verifier)
@@ -440,7 +444,6 @@ impl SDJWTVerifier {
                 .unwrap_or_default(),
         };
         let mut delegation = SDJWTVerifiedDelegation::default();
-        let mut last_claims = Map::new();
         for (n, link) in chain.links.iter().enumerate() {
             let terminal_allowed = n + 1 == chain.links.len() && chain.trailing_kb_jwt.is_none();
             let (header, claims) = self
@@ -466,32 +469,31 @@ impl SDJWTVerifier {
             delegation.delegate_payloads.push(alternatives);
             let (jwks, key_jsons): (Vec<Jwk>, Vec<String>) = keys.into_iter().unzip();
             delegation.cnfs.push(jwks);
+            delegation.link_claims.push(claims);
             preceding = PrecedingComponent {
                 jwt: &link.jwt,
                 disclosures: &link.disclosures,
                 algorithm,
                 keys: key_jsons,
             };
-            last_claims = claims;
         }
 
         if let Some((expected_aud, expected_nonce)) = key_binding {
             if open {
                 // A received chain is addressed to its Delegate Holder by the last link.
-                if last_claims.get("aud") != Some(&Value::String(expected_aud))
-                    || last_claims.get("nonce") != Some(&Value::String(expected_nonce))
-                {
-                    return Err(Error::InvalidInput(
-                        "The last chain link's `aud` or `nonce` is not the expected one"
-                            .to_string(),
-                    ));
+                let last_link = SDJWTComponent::ChainLink(chain.links.len() - 1);
+                let last_claim = |name| delegation.link_claims.last().and_then(|c| c.get(name));
+                if last_claim("nonce") != Some(&Value::String(expected_nonce)) {
+                    return Err(Error::InvalidNonce(last_link));
+                }
+                if last_claim("aud") != Some(&Value::String(expected_aud)) {
+                    return Err(Error::InvalidAudience(last_link));
                 }
             } else {
-                let key_binding_jwt = chain.trailing_kb_jwt.as_deref().ok_or_else(|| {
-                    Error::InvalidInput(
-                        "Key Binding is expected, but the chain has no final KB-JWT".to_string(),
-                    )
-                })?;
+                let key_binding_jwt = chain
+                    .trailing_kb_jwt
+                    .as_deref()
+                    .ok_or(Error::MissingKeyBinding)?;
                 let [jwk_json] = preceding.keys.as_slice() else {
                     return Err(Error::InvalidInput(
                         "The last chain link binds no single key for the final KB-JWT".to_string(),
@@ -502,16 +504,18 @@ impl SDJWTVerifier {
                     preceding.disclosures,
                     preceding.algorithm,
                 );
-                self.check_key_binding_jwt(KeyBindingCheck {
-                    key_binding_jwt,
-                    jwk_json: jwk_json.clone(),
-                    sd_hash,
-                    expected_aud,
-                    expected_nonce,
-                    kb_iat_window: &options.kb_iat_window,
-                    header_key_hints: false,
-                })
-                .await?;
+                let kb_claims = self
+                    .check_key_binding_jwt(KeyBindingCheck {
+                        key_binding_jwt,
+                        jwk_json: jwk_json.clone(),
+                        sd_hash,
+                        expected_aud,
+                        expected_nonce,
+                        kb_iat_window: &options.kb_iat_window,
+                        header_key_hints: false,
+                    })
+                    .await?;
+                self.key_binding_claims = Some(kb_claims);
             }
         } else if let Some(kb_jwt) = &chain.trailing_kb_jwt {
             check_key_binding_jwt_form(kb_jwt)?;
@@ -563,24 +567,27 @@ impl SDJWTVerifier {
         let claims = self.verified_claims.as_object().ok_or_else(|| {
             Error::InvalidState("processed payload is not a JSON object".to_string())
         })?;
-        SDJWTCommon::check_validity_period(claims)?;
+        SDJWTCommon::check_validity_period(claims, SDJWTComponent::IssuerJwt)?;
         if let Some(missing) = required_claims
             .iter()
             .find(|claim| !claims.contains_key(claim.as_str()))
         {
-            return Err(Error::InvalidInput(format!(
-                "Required claim `{missing}` is missing"
-            )));
+            return Err(Error::MissingRequiredClaim(missing.clone()));
         }
         Ok(())
     }
 
     async fn verify_key_binding_jwt(
-        &self,
+        &mut self,
         expected_aud: String,
         expected_nonce: String,
         kb_iat_window: &KbJwtIatWindow,
     ) -> Result<()> {
+        let key_binding_jwt = self
+            .sd_jwt_engine
+            .unverified_input_key_binding_jwt
+            .as_ref()
+            .ok_or(Error::MissingKeyBinding)?;
         let holder_public_key_payload_jwk = match &self.holder_public_key_payload {
             None => {
                 return Err(Error::KeyNotFound(
@@ -597,28 +604,27 @@ impl SDJWTVerifier {
         };
         let jwk_json = serde_json::to_string(&holder_public_key_payload_jwk)
             .map_err(|e| Error::DeserializationError(e.to_string()))?;
-        let key_binding_jwt = self
-            .sd_jwt_engine
-            .unverified_input_key_binding_jwt
-            .as_ref()
-            .ok_or(Error::InvalidState(
-                "Cannot take Key Binding JWK from String".to_string(),
-            ))?;
         let sd_hash = self.key_binding_digest_hash()?;
-        self.check_key_binding_jwt(KeyBindingCheck {
-            key_binding_jwt,
-            jwk_json,
-            sd_hash,
-            expected_aud,
-            expected_nonce,
-            kb_iat_window,
-            header_key_hints: true,
-        })
-        .await
+        let kb_claims = self
+            .check_key_binding_jwt(KeyBindingCheck {
+                key_binding_jwt,
+                jwk_json,
+                sd_hash,
+                expected_aud,
+                expected_nonce,
+                kb_iat_window,
+                header_key_hints: true,
+            })
+            .await?;
+        self.key_binding_claims = Some(kb_claims);
+        Ok(())
     }
 
-    /// Checks a Key Binding JWT as `check` describes.
-    async fn check_key_binding_jwt(&self, check: KeyBindingCheck<'_>) -> Result<()> {
+    /// Checks a Key Binding JWT as `check` describes and returns its claims.
+    async fn check_key_binding_jwt(
+        &self,
+        check: KeyBindingCheck<'_>,
+    ) -> Result<Map<String, Value>> {
         let KeyBindingCheck {
             key_binding_jwt,
             jwk_json,
@@ -655,15 +661,13 @@ impl SDJWTVerifier {
             self.signature_verifier.as_ref(),
         )
         .await?;
-        SDJWTCommon::check_validity_period(&claims)?;
+        SDJWTCommon::check_validity_period(&claims, SDJWTComponent::KeyBindingJwt)?;
         if claims.get("nonce") != Some(&Value::String(expected_nonce)) {
-            return Err(Error::InvalidInput("Invalid nonce".to_string()));
+            return Err(Error::InvalidNonce(SDJWTComponent::KeyBindingJwt));
         }
         // RFC 9901 §4.3: the KB-JWT `aud` is a single string.
         if claims.get("aud") != Some(&Value::String(expected_aud)) {
-            return Err(Error::InvalidInput(
-                "Invalid audience in KB-JWT".to_string(),
-            ));
+            return Err(Error::InvalidAudience(SDJWTComponent::KeyBindingJwt));
         }
         // RFC 9901 §4.3 requires `iat` in the KB-JWT, and §7.3 step 5e that
         // the creation time it gives is within an acceptable window.
@@ -675,7 +679,7 @@ impl SDJWTVerifier {
             return Err(Error::InvalidInput("Invalid digest in KB-JWT".to_string()));
         }
 
-        Ok(())
+        Ok(claims)
     }
 
     fn key_binding_digest_hash(&self) -> Result<String> {
@@ -782,7 +786,7 @@ fn check_chain_validity(n: usize, payload: &Map<String, Value>, now: u64) -> Res
     if let Some(exp) = numeric_date(payload, "exp")? {
         if exp < now.saturating_sub(CLOCK_SKEW_LEEWAY_SECONDS) as f64 {
             return Err(Error::ChainExpired {
-                component: format!("chain link {n}"),
+                component: SDJWTComponent::ChainLink(n),
                 exp,
             });
         }
@@ -790,7 +794,7 @@ fn check_chain_validity(n: usize, payload: &Map<String, Value>, now: u64) -> Res
     if let Some(nbf) = numeric_date(payload, "nbf")? {
         if nbf > now.saturating_add(CLOCK_SKEW_LEEWAY_SECONDS) as f64 {
             return Err(Error::ChainNotYetValid {
-                component: format!("chain link {n}"),
+                component: SDJWTComponent::ChainLink(n),
                 nbf,
             });
         }
@@ -835,7 +839,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{KbJwtIatWindow, SDJWTVerifierOptions};
-    use crate::error::{Error, Result};
+    use crate::error::{Error, Result, SDJWTComponent};
 
     const PRIVATE_ISSUER_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgUr2bNKuBPOrAaxsR\nnbSH6hIhmNTxSGXshDSUD1a1y7ihRANCAARvbx3gzBkyPDz7TQIbjF+ef1IsxUwz\nX1KWpmlVv+421F7+c1sLqGk4HUuoVeN8iOoAcE547pJhUEJyf5Asc6pP\n-----END PRIVATE KEY-----\n";
     const PUBLIC_ISSUER_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEb28d4MwZMjw8+00CG4xfnn9SLMVM\nM19SlqZpVb/uNtRe/nNbC6hpOB1LqFXjfIjqAHBOeO6SYVBCcn+QLHOqTw==\n-----END PUBLIC KEY-----\n";
@@ -2038,8 +2042,9 @@ mod tests {
         .await;
 
         assert!(
-            result.is_err(),
-            "Verifier accepted KB-JWT presentation with a future `iat`",
+            matches!(&result, Err(Error::KeyBindingNotFresh(m)) if m.contains("future")),
+            "{:?}",
+            result.err()
         );
     }
 
@@ -2052,10 +2057,10 @@ mod tests {
     #[pollster::test]
     async fn reject_kb_jwt_iat_older_than_default_window() {
         match verify_with_kb_iat(Value::from(now() - 400), Default::default()).await {
-            Err(Error::InvalidInput(message)) => {
+            Err(Error::KeyBindingNotFresh(message)) => {
                 assert!(message.contains("too old"), "got: {message}")
             }
-            Err(other) => panic!("expected InvalidInput, got: {other}"),
+            Err(other) => panic!("expected KeyBindingNotFresh, got: {other}"),
             Ok(_) => panic!("Verifier accepted a KB-JWT older than the default window"),
         }
     }
@@ -2129,7 +2134,14 @@ mod tests {
             SDJWTSerializationFormat::FlattenedJson,
         )
         .await;
-        assert_invalid_input(result, "audience");
+        assert!(
+            matches!(
+                &result,
+                Err(Error::InvalidAudience(SDJWTComponent::KeyBindingJwt))
+            ),
+            "{:?}",
+            result.err()
+        );
     }
 
     #[test]
@@ -2674,15 +2686,22 @@ mod tests {
     async fn reject_selectively_disclosed_expired_exp() {
         // RFC 9901 §7.1 step 6: validity is checked on the processed payload.
         let sd_jwt = sd_jwt_with_disclosed_claims(&[("exp", json!(1683000300))], &[0]);
-        assert_invalid_input(verify_compact(sd_jwt, Default::default()).await, "expired");
+        let result = verify_compact(sd_jwt, Default::default()).await;
+        assert!(
+            matches!(&result, Err(Error::Expired(SDJWTComponent::IssuerJwt))),
+            "{:?}",
+            result.err()
+        );
     }
 
     #[pollster::test]
     async fn reject_selectively_disclosed_future_nbf() {
         let sd_jwt = sd_jwt_with_disclosed_claims(&[("nbf", json!(9999999999u64))], &[0]);
-        assert_invalid_input(
-            verify_compact(sd_jwt, Default::default()).await,
-            "not yet valid",
+        let result = verify_compact(sd_jwt, Default::default()).await;
+        assert!(
+            matches!(&result, Err(Error::NotYetValid(SDJWTComponent::IssuerJwt))),
+            "{:?}",
+            result.err()
         );
     }
 
@@ -2698,7 +2717,12 @@ mod tests {
         // RFC 9901 §9.7: the Verifier ensures the claims it needs are present.
         let sd_jwt = sd_jwt_with_disclosed_claims(&[("sub", json!("user-1"))], &[0]);
         let options = SDJWTVerifierOptions::default().with_required_claims(&["exp"]);
-        assert_invalid_input(verify_compact(sd_jwt, options).await, "`exp`");
+        let result = verify_compact(sd_jwt, options).await;
+        assert!(
+            matches!(&result, Err(Error::MissingRequiredClaim(c)) if c == "exp"),
+            "{:?}",
+            result.err()
+        );
     }
 
     #[pollster::test]
@@ -2707,7 +2731,12 @@ mod tests {
         let disclosed = [("exp", json!(9999999999u64)), ("sub", json!("user-1"))];
         let sd_jwt = sd_jwt_with_disclosed_claims(&disclosed, &[1]);
         let options = SDJWTVerifierOptions::default().with_required_claims(&["exp"]);
-        assert_invalid_input(verify_compact(sd_jwt, options).await, "`exp`");
+        let result = verify_compact(sd_jwt, options).await;
+        assert!(
+            matches!(&result, Err(Error::MissingRequiredClaim(c)) if c == "exp"),
+            "{:?}",
+            result.err()
+        );
     }
 
     #[pollster::test]

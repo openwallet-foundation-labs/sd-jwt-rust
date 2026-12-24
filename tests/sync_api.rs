@@ -320,6 +320,41 @@ fn holder_requires_a_kb_signer_for_key_binding() {
 }
 
 #[test]
+fn extra_kb_claims_arrive_verified() {
+    let extra =
+        json!({"transaction_data_hashes": ["fk3"], "transaction_data_hashes_alg": "sha-256"});
+    let presentation = SDJWTHolder::new(
+        verifier(&[K1]),
+        Some(signer(HOLDER_KEY, None)),
+        issued_by_k1(COMPACT),
+        COMPACT,
+    )
+    .unwrap()
+    .create_presentation_with_kb_claims(
+        given_name_only(),
+        NONCE.to_owned(),
+        AUD.to_owned(),
+        extra.as_object().unwrap().clone(),
+    )
+    .unwrap();
+
+    let verified = SDJWTVerifier::new(
+        verifier(&[K1]),
+        presentation,
+        Some(AUD.to_owned()),
+        Some(NONCE.to_owned()),
+        COMPACT,
+    )
+    .unwrap();
+
+    let claims = verified.key_binding_claims.unwrap();
+    assert_eq!(claims["transaction_data_hashes"], json!(["fk3"]));
+    assert_eq!(claims["transaction_data_hashes_alg"], "sha-256");
+    assert_eq!(claims["aud"], AUD);
+    assert_eq!(claims["nonce"], NONCE);
+}
+
+#[test]
 fn verifier_propagates_verifier_error() {
     let presentation = present(issued_by_k1(COMPACT), &[K1], COMPACT);
 
