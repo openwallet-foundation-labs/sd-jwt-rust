@@ -527,7 +527,7 @@ async fn delegate_needs_a_key_binding_signer() {
 
 #[pollster::test]
 async fn delegate_stops_at_the_depth_limit() {
-    // Each hop is signed by the key the previous component bound; the keys alternate.
+    // Each link is signed by the key the previous component bound; the keys alternate.
     let keys = [
         (HOLDER_KEY, holder_jwk()),
         (ISSUER_KEY_2, jwk_of(ISSUER_PUBLIC_KEY_2)),
@@ -1156,4 +1156,33 @@ async fn presenting_a_chain_refuses_a_claims_selection() {
         .await
         .unwrap();
     assert_eq!(presented, chain);
+}
+
+#[pollster::test]
+async fn invalid_delegate_jwk_is_rejected_before_signing() {
+    let mut holder = SDJWTHolder::new(
+        Box::new(issuer_verifier()),
+        Some(Box::new(FailingSigner)),
+        issue(SDJWTDigestAlgorithm::Sha256).await,
+        COMPACT,
+    )
+    .await
+    .unwrap();
+    for jwk in [
+        json!({}),
+        json!({"kty":"EC","crv":"P-256"}),
+        json!({"kty":"oct","k":"YWJj"}),
+        json!({"kty":"OKP","crv":"Ed25519","x":"!"}),
+    ] {
+        let err = delegate(
+            &mut holder,
+            vec![json!({"cnf":{"jwk":jwk}})],
+            None,
+            None,
+            ChainBindingMode::SdHash,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidDelegatePayload(_)), "{err:?}");
+    }
 }

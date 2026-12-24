@@ -575,7 +575,7 @@ impl SDJWTHolder {
     ///   or `...`, or disagree on having `cnf`
     /// * `InvalidInput` - If there is no Key Binding signer, `aud` or `nonce` is empty, the
     ///   serialization is not compact, the preceding component binds no key, the selected
-    ///   alternative is missing, or the Disclosure arguments do not fit the hop
+    ///   alternative is missing, or the Disclosure arguments do not fit this delegation
     /// * `ChainDepthLimitExceeded` - If the chain already has [`MAX_DELEGATION_DEPTH`] links
     pub async fn delegate(
         &mut self,
@@ -586,6 +586,38 @@ impl SDJWTHolder {
         drop_disclosures: Option<HashSet<String>>,
         binding_mode: ChainBindingMode,
     ) -> Result<String> {
+        let disclosures = delegate_payloads
+            .into_iter()
+            .map(crate::DelegateDisclosure::new)
+            .collect::<Result<Vec<_>>>()?;
+        self.delegate_with_disclosures(
+            disclosures,
+            aud,
+            nonce,
+            crate::DelegationOptions {
+                claims_to_disclose,
+                drop_disclosures,
+                binding_mode,
+                digest_algorithm: None,
+            },
+        )
+        .await
+    }
+
+    /// Delegate using the supplied encoded alternatives and their nested Disclosures.
+    pub async fn delegate_with_disclosures(
+        &mut self,
+        disclosures: Vec<crate::DelegateDisclosure>,
+        aud: String,
+        nonce: String,
+        options: crate::DelegationOptions,
+    ) -> Result<String> {
+        let crate::DelegationOptions {
+            claims_to_disclose,
+            drop_disclosures,
+            binding_mode,
+            digest_algorithm,
+        } = options;
         if self.sd_jwt_engine.serialization_format != SDJWTSerializationFormat::Compact {
             return Err(Error::InvalidInput(
                 "Delegation chains are only supported in compact serialization".to_string(),
@@ -666,7 +698,8 @@ impl SDJWTHolder {
                 delegate::compute_issuer_jwt_hash(preceding_jwt, algorithm),
             ),
         };
-        let alternatives = delegate::link_alternatives(delegate_payloads, algorithm)?;
+        let algorithm = digest_algorithm.unwrap_or(algorithm);
+        let alternatives = delegate::link_alternatives(disclosures, algorithm)?;
 
         let mut payload = Map::new();
         payload.insert(

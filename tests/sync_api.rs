@@ -437,3 +437,38 @@ fn sync_delegation_round_trips() {
     assert_eq!(verified.verified_claims["given_name"], "John");
     assert!(verified.verified_claims.get("scope").is_none());
 }
+
+#[cfg(feature = "delegate")]
+#[test]
+fn sync_prepared_disclosure_round_trips() {
+    use sd_jwt_rs::{DelegateDisclosure, DelegationOptions};
+    let mut holder = SDJWTHolder::new(
+        verifier(&[K1]),
+        Some(signer(HOLDER_KEY, None)),
+        issued_by_k1(COMPACT),
+        COMPACT,
+    )
+    .unwrap();
+    let prepared = DelegateDisclosure::new(json!({"scope":"read"})).unwrap();
+    let chain = holder
+        .delegate_with_disclosures(
+            vec![prepared],
+            AUD.into(),
+            NONCE.into(),
+            DelegationOptions::default(),
+        )
+        .unwrap();
+    let verified = SDJWTVerifier::verify_delegation(
+        verifier(&[K1]),
+        chain,
+        Some(AUD.into()),
+        Some(NONCE.into()),
+        COMPACT,
+        SDJWTVerifierOptions::default().with_delegation(true),
+    )
+    .unwrap();
+    assert_eq!(
+        verified.delegation.as_ref().unwrap().delegate_payloads[0][0]["scope"],
+        "read"
+    );
+}
