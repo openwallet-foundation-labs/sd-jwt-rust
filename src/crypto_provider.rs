@@ -150,13 +150,14 @@ impl SDJWTSignerHeader {
     }
 
     /// Identify the key by its certificate's base64url SHA-1 thumbprint (`x5t`).
+    /// Signing fails if it does not decode to 20 bytes.
     pub fn with_x5t(mut self, x5t: &str) -> Self {
         self.x5t = Some(x5t.to_owned());
         self
     }
 
     /// Identify the key by its certificate's base64url SHA-256 thumbprint
-    /// (`x5t#S256`).
+    /// (`x5t#S256`). Signing fails if it does not decode to 32 bytes.
     pub fn with_x5t_s256(mut self, x5t_s256: &str) -> Self {
         self.x5t_s256 = Some(x5t_s256.to_owned());
         self

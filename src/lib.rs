@@ -44,6 +44,7 @@ mod disclosure;
 pub mod error;
 pub mod holder;
 pub mod issuer;
+mod processing;
 #[cfg(feature = "sync")]
 pub mod sync;
 pub mod utils;
@@ -97,6 +98,19 @@ pub enum SDJWTSerializationFormat {
     GeneralJson,
     /// Base64-encoded representation
     Compact,
+}
+
+/// RFC 7515 §4.1.7, §4.1.8: a certificate thumbprint is the base64url
+/// encoding of a `len`-byte digest.
+fn thumbprint(name: &str, value: Option<String>, len: usize) -> Result<Option<String>> {
+    match value {
+        Some(value) if base64url_decode(&value).map_or(true, |digest| digest.len() != len) => {
+            Err(Error::InvalidInput(format!(
+                "`{name}` must be the base64url encoding of a {len}-byte thumbprint"
+            )))
+        }
+        value => Ok(value),
+    }
 }
 
 /// The JWS protected header, minted (`encode_jws`) and parsed
@@ -166,8 +180,8 @@ impl ProtectedHeader {
             .transpose()?;
         header.jku = signer.jku;
         header.x5u = signer.x5u;
-        header.x5t = signer.x5t;
-        header.x5t_s256 = signer.x5t_s256;
+        header.x5t = thumbprint("x5t", signer.x5t, 20)?;
+        header.x5t_s256 = thumbprint("x5t#S256", signer.x5t_s256, 32)?;
         Ok(header)
     }
 
@@ -588,7 +602,7 @@ impl SDJWTCommon {
         match the_object {
             Value::Object(obj) => {
                 for (key, value) in obj.iter() {
-                    if key == SD_DIGESTS_KEY || key == SD_LIST_PREFIX {
+                    if [SD_DIGESTS_KEY, SD_LIST_PREFIX, DIGEST_ALG_KEY].contains(&key.as_str()) {
                         return Err(Error::DataFieldMismatch(format!(
                             "Claim object cannot have `{}` field",
                             key
@@ -959,6 +973,7 @@ mod tests {
         for (claims, reserved) in [
             (json!({ "_sd": "x" }), "_sd"),
             (json!({ "...": "x" }), "..."),
+            (json!({ "address": [{ "_sd_alg": "sha-256" }] }), "_sd_alg"),
         ] {
             let err = SDJWTCommon::check_for_sd_claim(&claims).unwrap_err();
             assert!(

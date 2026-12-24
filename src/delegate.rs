@@ -9,7 +9,6 @@ mod disclosure;
 pub(crate) mod transaction_data;
 use crate::error::{Error, Result};
 use crate::utils::jwt_payload_decode;
-use crate::verifier::DisclosureResolver;
 use crate::{
     SDJWTCommon, SDJWTDigestAlgorithm, CNF_KEY, COMBINED_SERIALIZATION_FORMAT_SEPARATOR,
     DELEGATE_PAYLOAD_KEY, DIGEST_ALG_KEY, ISSUER_JWT_HASH_KEY, JWT_SEPARATOR, KB_DIGEST_KEY,
@@ -355,20 +354,14 @@ pub(crate) fn disclosed_alternative_digest(
 /// Keeps the chosen alternative and the Disclosures it refers to, in their original order.
 pub(crate) fn narrow_to_digest(link: &mut ChainLink, selected: Option<&str>) -> Result<()> {
     let algorithm = component_digest_algorithm(&link.payload)?;
-    let alternatives = resolve_link(
-        0,
-        &link.payload,
-        &link.disclosures,
-        algorithm,
-        true,
-        &mut HashSet::new(),
-    )
-    .map_err(|e| match e {
-        Error::InvalidDisclosure(_) => {
-            Error::InvalidInput("A Disclosure matches none of the alternatives".into())
-        }
-        other => other,
-    })?;
+    let alternatives = resolve_link(0, &link.payload, &link.disclosures, algorithm, true).map_err(
+        |e| match e {
+            Error::InvalidDisclosure(_) => {
+                Error::InvalidInput("A Disclosure matches none of the alternatives".into())
+            }
+            other => other,
+        },
+    )?;
     let chosen = alternatives
         .into_iter()
         .find(|a| a.digest.as_deref() == selected)
@@ -390,7 +383,6 @@ pub(crate) fn narrowed_alternative_binds_a_jwk(link: &ChainLink) -> Result<bool>
         &link.disclosures,
         component_digest_algorithm(&link.payload)?,
         false,
-        &mut HashSet::new(),
     )?;
     Ok(binds_a_jwk(&Value::Object(alternatives.remove(0))))
 }
@@ -488,16 +480,14 @@ fn index_disclosures(
     Ok(indexed)
 }
 
-/// Fails unless every Disclosure is referenced from `payload`, directly or through another one.
-pub(crate) fn ensure_referenced(
+/// `payload` with `disclosures` applied; every one must be referenced, directly or through another.
+pub(crate) fn apply_disclosures(
     payload: &Map<String, Value>,
     disclosures: &[String],
     algorithm: SDJWTDigestAlgorithm,
-) -> Result<()> {
+) -> Result<Value> {
     let indexed = index_disclosures(disclosures, algorithm)?;
-    let mut referenced = Vec::new();
-    DisclosureResolver::new(&indexed, &mut referenced).resolve(&Value::Object(payload.clone()))?;
-    check_used(&indexed, &referenced.into_iter().collect())
+    crate::processing::process_payload(payload, &indexed)
 }
 
 fn check_used(indexed: &HashMap<String, Value>, used: &HashSet<String>) -> Result<()> {
@@ -516,16 +506,15 @@ fn resolve_payload(
     seen: &mut HashSet<String>,
     used: &mut HashSet<String>,
 ) -> Result<Map<String, Value>> {
-    if !value.is_object()
-        || value.get(DIGEST_ALG_KEY).is_some()
-        || value.get(SD_LIST_PREFIX).is_some()
-    {
-        return Err(Error::InvalidDelegatePayload(
-            "Invalid Delegate Payload object".into(),
-        ));
-    }
-    let mut nested = Vec::new();
-    let resolved = DisclosureResolver::new(indexed, &mut nested).resolve_delegate(value)?;
+    let payload = value
+        .as_object()
+        .filter(|object| {
+            !object.contains_key(DIGEST_ALG_KEY) && !object.contains_key(SD_LIST_PREFIX)
+        })
+        .ok_or_else(|| {
+            Error::InvalidDelegatePayload("Invalid Delegate Payload object".to_string())
+        })?;
+    let (resolved, nested) = crate::processing::process_delegate_payload(payload, indexed)?;
     let digest_len = match algorithm {
         SDJWTDigestAlgorithm::Sha256 => 32,
         SDJWTDigestAlgorithm::Sha384 => 48,
@@ -558,19 +547,17 @@ fn resolve_payload(
 
 /// The alternatives of a received link disclosed by its own Disclosures, in array order.
 ///
-/// RFC 9901 §7.1 steps 4 and 5 apply to the link's segment: no digest repeats,
-/// here or in an earlier component (`seen` holds theirs), and every Disclosure
-/// is referenced by one of the link's digests. Without `open`, exactly one
-/// alternative must be disclosed; with it, at least one.
+/// RFC 9901 §7.1 steps 4 and 5 apply to each link on its own: none of its
+/// digests repeats, and one of them references every Disclosure. Without
+/// `open`, exactly one alternative must be disclosed; with it, at least one.
 pub(crate) fn resolve_alternatives(
     n: usize,
     claims: &Map<String, Value>,
     disclosures: &[String],
     algorithm: SDJWTDigestAlgorithm,
     open: bool,
-    seen: &mut HashSet<String>,
 ) -> Result<Vec<Map<String, Value>>> {
-    Ok(resolve_link(n, claims, disclosures, algorithm, open, seen)?
+    Ok(resolve_link(n, claims, disclosures, algorithm, open)?
         .into_iter()
         .map(|a| a.payload)
         .collect())
@@ -582,7 +569,6 @@ fn resolve_link(
     disclosures: &[String],
     algorithm: SDJWTDigestAlgorithm,
     open: bool,
-    seen: &mut HashSet<String>,
 ) -> Result<Vec<ResolvedAlternative>> {
     let elements = claims
         .get(DELEGATE_PAYLOAD_KEY)
@@ -618,6 +604,7 @@ fn resolve_link(
 
     let by_digest = index_disclosures(disclosures, algorithm)?;
     let mut resolved = Vec::new();
+    let mut seen = HashSet::new();
     let mut referenced = HashSet::new();
     for element in elements {
         let mut used = HashSet::new();
@@ -628,7 +615,7 @@ fn resolve_link(
                     &Value::Object(object.clone()),
                     algorithm,
                     &by_digest,
-                    seen,
+                    &mut seen,
                     &mut used,
                 )?,
             ),
@@ -648,7 +635,7 @@ fn resolve_link(
                 used.insert(digest.to_owned());
                 (
                     Some(digest.to_owned()),
-                    resolve_payload(value, algorithm, &by_digest, seen, &mut used)?,
+                    resolve_payload(value, algorithm, &by_digest, &mut seen, &mut used)?,
                 )
             }
         };

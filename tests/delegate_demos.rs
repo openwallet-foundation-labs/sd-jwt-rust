@@ -949,17 +949,63 @@ async fn delegable_typ_on_a_link_without_cnf_is_rejected() {
 }
 
 #[pollster::test]
-async fn terminal_typ_on_a_link_with_cnf_is_rejected() {
+async fn cnf_on_a_terminal_typ_binds_no_key() {
     let chain = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
-    let tampered = edit_link(&chain, 0, HOLDER_KEY, |header, _| {
+    let terminal = edit_link(&chain, 0, HOLDER_KEY, |header, _| {
         header.insert("typ".into(), json!("kb+sd-jwt"));
     });
-    let result = verify(tampered).await;
+    for result in [
+        verify(terminal.clone()).await,
+        verify_delegation(terminal.clone(), Some(LINK_AUD), Some(LINK_NONCE)).await,
+    ] {
+        let verifier = result.unwrap();
+        assert_eq!(last_payload(&verifier), &as_map(bound_payload("a")));
+        assert_eq!(cnfs(&verifier), &vec![Vec::<Jwk>::new()]);
+    }
+    assert_input_error(verify_kb(terminal.clone()).await, "Key Binding is expected");
+
+    // A KB-JWT signed with that key is still refused.
+    let last = segments(&terminal)[1].join("~");
+    let kb_jwt = sign_jws(
+        &as_map(json!({"alg": "ES256", "typ": "kb+jwt"})),
+        &as_map(json!({
+            "aud": AUD,
+            "nonce": NONCE,
+            "iat": now(),
+            "sd_hash": sha256(&format!("{last}~"))
+        })),
+        ISSUER_KEY_2,
+        Algorithm::ES256,
+    );
+    let result = verify_kb(format!("{terminal}{kb_jwt}")).await;
     assert!(
-        matches!(result, Err(Error::InvalidDelegatePayload(_))),
+        matches!(result, Err(Error::ChainTypMismatch { link: 0, .. })),
         "{:?}",
         result.err()
     );
+
+    // The Delegate Holder can present the chain, but not with Key Binding or another link.
+    let mut delegate_holder = holder(terminal, Some(ISSUER_KEY_2)).await;
+    let presentation = delegate_holder
+        .create_presentation(Map::new(), None, None)
+        .await
+        .unwrap();
+    verify(presentation).await.unwrap();
+    assert!(delegate_holder
+        .create_presentation(Map::new(), Some(NONCE.into()), Some(AUD.into()))
+        .await
+        .is_err());
+    assert!(delegate_holder
+        .delegate(
+            vec![terminal_payload("b")],
+            LINK_AUD.into(),
+            LINK_NONCE.into(),
+            None,
+            None,
+            ChainBindingMode::SdHash,
+        )
+        .await
+        .is_err());
 }
 
 #[pollster::test]
@@ -1455,47 +1501,101 @@ async fn unreferenced_disclosure_in_a_link_segment_is_rejected() {
 }
 
 #[pollster::test]
-async fn duplicate_digest_across_components_is_rejected() {
-    // Link 1 repeats link 0's alternative: the same stub, resolved by the same Disclosure.
-    let hop1 = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
-    let link0 = segments(&hop1)[1].clone();
-    let hop2 = next_hop(
-        hop1,
-        ISSUER_KEY_2,
-        0,
-        vec![bound_payload("b")],
-        ChainBindingMode::SdHash,
-    )
-    .await;
-    let link0_payload = payload(&link0[0])["delegate_payload"].clone();
-    let replayed = edit_link(&hop2, 1, ISSUER_KEY_2, |_, claims| {
-        claims.insert("delegate_payload".into(), link0_payload);
-    });
-    let mut parts = segments(&replayed);
-    parts[2].truncate(1);
-    parts[2].push(link0[1].clone());
-    let result = verify(join_segments(&parts)).await;
-    assert!(
-        matches!(result, Err(Error::DuplicateDigestError(_))),
-        "{:?}",
-        result.err()
+async fn same_disclosures_on_two_links_are_accepted() {
+    use sd_jwt_rs::{DelegateDisclosure, DelegationOptions};
+    let nested = b64(br#"["s1", "scope", "read"]"#);
+    let mut payload = bound_payload("a");
+    payload["_sd"] = json!([sha256(&nested)]);
+    let outer = b64(json!(["s2", payload]).to_string().as_bytes());
+    let prepared = DelegateDisclosure::from_encoded(outer.clone(), vec![nested.clone()]).unwrap();
+
+    let mut chain = issue(SDJWTDigestAlgorithm::Sha256).await;
+    for key in [HOLDER_KEY, ISSUER_KEY_2] {
+        chain = holder(chain, Some(key))
+            .await
+            .delegate_with_disclosures(
+                vec![prepared.clone()],
+                LINK_AUD.into(),
+                LINK_NONCE.into(),
+                DelegationOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let parts = segments(&chain);
+    assert_eq!(parts[1][1..], [outer, nested.clone()]);
+    assert_eq!(parts[2][1..], parts[1][1..]);
+
+    let verifier = verify_kb(present(chain.clone(), ISSUER_KEY_2, 0).await)
+        .await
+        .unwrap();
+    let mut expected = bound_payload("a");
+    expected["scope"] = json!("read");
+    assert_eq!(
+        delegate_payloads(&verifier),
+        &vec![vec![as_map(expected.clone())], vec![as_map(expected)]]
     );
 
-    // A link stub that repeats one of the Issuer's digests.
+    // Each link still needs its own copy: link 1's does not serve link 0.
+    let mut moved = parts;
+    moved[1].retain(|part| part != &nested);
+    assert!(verify(join_segments(&moved)).await.is_err());
+
+    // Withholding it would leave link 0's copy, which `sd_hash` covers.
+    let mut delegate_holder = holder(chain, Some(ISSUER_KEY_2)).await;
+    delegate_holder.withhold_disclosures(HashSet::from([nested]));
+    assert!(delegate_holder
+        .create_presentation(Map::new(), None, None)
+        .await
+        .is_err());
+}
+
+#[pollster::test]
+async fn issuer_digest_on_a_link_is_an_undisclosed_alternative() {
     let chain = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
     let issuer_digest = payload(&segments(&chain)[0][0])["_sd"][0].clone();
-    let tampered = edit_link(&chain, 0, HOLDER_KEY, |_, claims| {
+    let with_digest = edit_link(&chain, 0, HOLDER_KEY, |_, claims| {
         claims["delegate_payload"]
             .as_array_mut()
             .unwrap()
             .push(json!({"...": issuer_digest}));
     });
-    let result = verify(tampered).await;
-    assert!(
-        matches!(result, Err(Error::DuplicateDigestError(_))),
-        "{:?}",
-        result.err()
-    );
+    let verifier = verify(with_digest).await.unwrap();
+    assert_eq!(last_payload(&verifier), &as_map(bound_payload("a")));
+}
+
+#[pollster::test]
+async fn digest_repeated_within_a_link_is_rejected() {
+    let chain = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
+    let repeated_alternative = edit_link(&chain, 0, HOLDER_KEY, |_, claims| {
+        let alternatives = claims["delegate_payload"].as_array_mut().unwrap();
+        alternatives.push(alternatives[0].clone());
+    });
+    // Two alternatives that refer to the same undisclosed digest.
+    let outer = |name: &str| {
+        let payload = json!({"name": name, "_sd": [sha256("shared")]});
+        b64(json!(["salt", payload]).to_string().as_bytes())
+    };
+    let (a, b) = (outer("a"), outer("b"));
+    let mut parts = segments(&edit_link(&chain, 0, HOLDER_KEY, |header, claims| {
+        header.insert("typ".into(), json!("kb+sd-jwt"));
+        claims.insert(
+            "delegate_payload".into(),
+            json!([{"...": sha256(&a)}, {"...": sha256(&b)}]),
+        );
+    }));
+    parts[1].truncate(1);
+    parts[1].extend([a, b]);
+    for result in [
+        verify(repeated_alternative).await,
+        verify_delegation(join_segments(&parts), None, None).await,
+    ] {
+        assert!(
+            matches!(result, Err(Error::DuplicateDigestError(_))),
+            "{:?}",
+            result.err()
+        );
+    }
 }
 
 // ---- Claims, keys and hashes of a link ----
@@ -1658,8 +1758,8 @@ fn signer_with_header_hints(pem: &str) -> Box<dyn SDJWTSigner> {
         .with_x5c(vec![vec![1, 2, 3]])
         .with_jku("https://keys.example.com/jwks")
         .with_x5u("https://keys.example.com/cert")
-        .with_x5t("dGh1bWI")
-        .with_x5t_s256("dGh1bWIy"),
+        .with_x5t(&b64(&[1; 20]))
+        .with_x5t_s256(&b64(&[2; 32])),
     )
 }
 
@@ -2602,6 +2702,57 @@ async fn transaction_alternatives_require_the_requested_disclosures() {
 
 #[cfg(feature = "delegate-transaction-data")]
 #[rstest]
+#[case::dsd_jwt(sd_jwt_rs::DelegateFormat::DsdJwt, true)]
+#[case::dsd_jwt_kb(sd_jwt_rs::DelegateFormat::DsdJwtKb, false)]
+#[pollster::test]
+async fn transaction_response_may_be_terminal_only_for_dsd_jwt(
+    #[case] format: sd_jwt_rs::DelegateFormat,
+    #[case] accepted: bool,
+) {
+    use sd_jwt_rs::{
+        DelegateDisclosure, DelegateTransactionData, DelegateTransactionRequest, TransactionHashing,
+    };
+    let request = DelegateTransactionRequest {
+        credential_id: "car".into(),
+        transactions: vec![DelegateTransactionData::new(
+            vec!["car".into()],
+            format,
+            DelegateDisclosure::new(bound_payload("a")).unwrap(),
+        )
+        .unwrap()
+        .encode()
+        .unwrap()],
+        transaction_hashing: TransactionHashing::Disabled,
+    };
+    let chain = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY))
+        .await
+        .delegate_from_transaction_data(
+            &request,
+            LINK_AUD.into(),
+            LINK_NONCE.into(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let terminal = edit_link(&chain, 0, HOLDER_KEY, |header, _| {
+        header.insert("typ".into(), json!("kb+sd-jwt"));
+    });
+    for (input, expected) in [(chain, true), (terminal, accepted)] {
+        let result = SDJWTVerifier::verify_delegation_from_transaction_data(
+            issuer_verifier(),
+            input,
+            LINK_AUD.into(),
+            LINK_NONCE.into(),
+            &request,
+            Default::default(),
+        )
+        .await;
+        assert_eq!(result.is_ok(), expected, "{:?}", result.err());
+    }
+}
+
+#[cfg(feature = "delegate-transaction-data")]
+#[rstest]
 #[case::optional_binding(sd_jwt_rs::DelegateFormat::DsdJwt)]
 #[case::required_binding(sd_jwt_rs::DelegateFormat::DsdJwtKb)]
 #[pollster::test]
@@ -2763,4 +2914,167 @@ async fn request_shows_the_payloads_that_are_signed(
     assert_eq!(verified.delegation.unwrap().delegate_payloads[0], shown);
     request.transactions[0] = make(DelegateDisclosure::from_encoded(outer, vec![address]).unwrap());
     assert!(request.delegate_payloads().is_err());
+}
+
+/// A terminal chain on an Issuer JWT with `extra` claims, followed by `disclosures`.
+fn chain_on_issuer_claims(extra: Value, disclosures: &[String]) -> String {
+    let mut claims = as_map(json!({
+        "iss": "https://issuer.example.com",
+        "cnf": {"jwk": holder_jwk()}
+    }));
+    claims.extend(as_map(extra));
+    let mut issued = sign_jws(
+        &as_map(json!({"alg": "ES256"})),
+        &claims,
+        ISSUER_KEY,
+        Algorithm::ES256,
+    );
+    for disclosure in disclosures {
+        issued = format!("{issued}~{disclosure}");
+    }
+    hand_built_terminal_chain(&format!("{issued}~"))
+}
+
+fn encode_disclosure(content: Value) -> String {
+    b64(content.to_string().as_bytes())
+}
+
+#[rstest]
+#[case::expired(json!(["s", "exp", 1000]))]
+#[case::not_yet_valid(json!(["s", "nbf", 4102444800u64]))]
+#[case::numeric_salt(json!([5, "name", "a"]))]
+#[case::nested_sd_alg(json!(["s", "address", {"_sd_alg": "sha-256"}]))]
+#[case::malformed_sd(json!(["s", "address", {"_sd": false}]))]
+#[pollster::test]
+async fn chain_with_an_invalid_issuer_disclosure_is_rejected(#[case] content: Value) {
+    let chain = |content: Value| {
+        let disclosure = encode_disclosure(content);
+        chain_on_issuer_claims(json!({"_sd": [sha256(&disclosure)]}), &[disclosure])
+    };
+    assert!(verify(chain(content.clone())).await.is_err());
+    assert!(verify_delegation(chain(content), None, None).await.is_err());
+
+    // Control: a valid Disclosure in the same place verifies.
+    let verified = verify(chain(json!(["s", "exp", now() + 3600])))
+        .await
+        .unwrap();
+    assert!(verified.verified_claims["exp"].is_number());
+}
+
+#[pollster::test]
+async fn required_claims_are_the_issuers_in_a_chain() {
+    let verify_requiring = |chain: String, claim: &'static str| async move {
+        SDJWTVerifier::new_with_options(
+            issuer_verifier(),
+            chain,
+            None,
+            None,
+            COMPACT,
+            accepting_delegation().with_required_claims(&[claim]),
+        )
+        .await
+    };
+    let chain = chain_on_issuer_claims(json!({"vct": "car"}), &[]);
+    verify_requiring(chain.clone(), "vct").await.unwrap();
+    // `scope` is only in the Delegate Payload.
+    assert_input_error(verify_requiring(chain, "scope").await, "`scope`");
+}
+
+#[pollster::test]
+async fn final_kb_jwt_with_an_aud_array_is_rejected() {
+    let chain = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
+    let presentation = present(chain, ISSUER_KEY_2, 0).await;
+    let (body, kb_jwt) = presentation.rsplit_once('~').unwrap();
+    let with_aud = |aud: Value| {
+        let kb_jwt = resign(kb_jwt, ISSUER_KEY_2, |_, claims| {
+            claims.insert("aud".to_owned(), aud);
+        });
+        format!("{body}~{kb_jwt}")
+    };
+    verify_kb(with_aud(json!(AUD))).await.unwrap();
+    assert_input_error(verify_kb(with_aud(json!([AUD]))).await, "audience");
+}
+
+/// A terminal chain whose Delegate Payload nests `count` Disclosures, each 60 arrays deep.
+async fn deeply_nested_chain(count: usize) -> String {
+    let nest = |inner: Value| (0..60).fold(inner, |value, _| json!([value]));
+    let mut disclosures = Vec::new();
+    let mut value = nest(json!("end"));
+    for _ in 0..count {
+        let disclosure = encode_disclosure(json!(["s", value]));
+        value = nest(json!([{"...": sha256(&disclosure)}]));
+        disclosures.push(disclosure);
+    }
+    let issued = issue(SDJWTDigestAlgorithm::Sha256).await;
+    let link = sign_jws(
+        &link_header("kb+sd-jwt"),
+        &link_claims(json!([{"deep": value}]), "sha-256", sha256(&issued)),
+        HOLDER_KEY,
+        Algorithm::ES256,
+    );
+    format!("{issued}~{link}~{}~", disclosures.join("~"))
+}
+
+#[pollster::test]
+async fn delegate_payload_nesting_is_limited_across_disclosures() {
+    verify(deeply_nested_chain(1).await).await.unwrap();
+    assert_invalid_disclosure(verify(deeply_nested_chain(2).await).await);
+}
+
+#[pollster::test]
+async fn chain_ending_in_a_jwt_that_is_not_a_kb_jwt_is_rejected() {
+    let chain = first_hop(vec![bound_payload("a")], ChainBindingMode::SdHash).await;
+    let presentation = present(chain, ISSUER_KEY_2, 0).await;
+    let (body, kb_jwt) = presentation.rsplit_once('~').unwrap();
+    // Control: a well-formed KB-JWT is not verified unless one is expected.
+    verify(presentation.clone()).await.unwrap();
+    let retyped = resign(kb_jwt, ISSUER_KEY_2, |header, _| {
+        header.insert("typ".to_owned(), json!("JWT"));
+    });
+    assert_input_error(verify(format!("{body}~{retyped}")).await, "header type");
+}
+
+#[pollster::test]
+async fn delegation_from_a_selectively_disclosed_cnf() {
+    let cnf = encode_disclosure(json!(["s", "cnf", {"jwk": holder_jwk()}]));
+    let jwt = sign_jws(
+        &as_map(json!({"alg": "ES256"})),
+        &as_map(json!({"iss": "https://issuer.example.com", "_sd": [sha256(&cnf)]})),
+        ISSUER_KEY,
+        Algorithm::ES256,
+    );
+    let issued = format!("{jwt}~{cnf}~");
+
+    // Forwarding the chain without the Issuer's `cnf` is refused.
+    let without_cnf = holder(issued.clone(), Some(HOLDER_KEY))
+        .await
+        .delegate(
+            vec![bound_payload("a")],
+            LINK_AUD.to_owned(),
+            LINK_NONCE.to_owned(),
+            Some(Map::new()),
+            None,
+            ChainBindingMode::IssuerJwtHash,
+        )
+        .await;
+    assert!(matches!(without_cnf, Err(Error::InvalidInput(m)) if m.contains("binds no key")));
+
+    let mut delegating = holder(issued, Some(HOLDER_KEY)).await;
+    let chain = delegate_with(
+        &mut delegating,
+        vec![bound_payload("a")],
+        None,
+        ChainBindingMode::IssuerJwtHash,
+    )
+    .await;
+    verify_kb(present(chain.clone(), ISSUER_KEY_2, 0).await)
+        .await
+        .unwrap();
+
+    let mut delegate_holder = holder(chain, Some(ISSUER_KEY_2)).await;
+    delegate_holder.withhold_disclosures(HashSet::from([cnf]));
+    let withheld = delegate_holder
+        .create_presentation(Map::new(), None, None)
+        .await;
+    assert!(matches!(withheld, Err(Error::InvalidInput(m)) if m.contains("binds no key")));
 }

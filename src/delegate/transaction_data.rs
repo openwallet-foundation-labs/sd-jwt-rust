@@ -202,16 +202,17 @@ impl DelegateTransactionRequest {
             disclosures.push(t.transaction.disclosure()?);
         }
         let alternatives = super::build_alternatives(disclosures, algorithm, true)?;
-        // Draft §6 allows either final link type for dSD-JWT.
-        if alternatives.typ != KB_SD_JWT_KB_TYP_HEADER
-            && self
-                .transactions
-                .iter()
-                .any(|t| t.transaction.format == DelegateFormat::DsdJwtKb)
-        {
+        if self.requires_key_binding() && alternatives.typ != KB_SD_JWT_KB_TYP_HEADER {
             return Err(invalid("format does not match key binding"));
         }
         Ok(alternatives)
+    }
+
+    /// Draft §6 allows either `typ` on the last link of a dSD-JWT, only `kb-sd-jwt+kb` for dSD-JWT+KB.
+    fn requires_key_binding(&self) -> bool {
+        self.transactions
+            .iter()
+            .any(|t| t.transaction.format == DelegateFormat::DsdJwtKb)
     }
 
     fn hashes(&self, algorithm: Algorithm) -> Vec<String> {
@@ -279,7 +280,7 @@ impl DelegateTransactionRequest {
             .get(DELEGATE_PAYLOAD_KEY)
             .and_then(Value::as_array)
             .ok_or_else(|| invalid("missing alternatives"))?;
-        if link_binds_a_key(link)? != (expected.typ == KB_SD_JWT_KB_TYP_HEADER)
+        if (self.requires_key_binding() && !link_binds_a_key(link)?)
             || !expected.stubs.iter().all(|stub| stubs.contains(stub))
             || link.disclosures.len() != expected.disclosures.len()
             || !expected

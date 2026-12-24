@@ -160,8 +160,10 @@ such as `ES256`), which is selected by the signer.
 
 ### Key Binding JWT freshness
 
-When a presentation carries a Key Binding JWT, the Verifier checks that its
-`iat` is within an acceptable window of its own clock (RFC 9901 §7.3 step 5e).
+When `expected_aud` and `expected_nonce` are given, the Verifier requires a Key
+Binding JWT and verifies it; without them, one that is present must be
+well-formed but is not verified. Verifying it includes checking that its `iat`
+is within an acceptable window of its own clock (RFC 9901 §7.3 step 5e).
 By default the Key Binding JWT may be at most 5 minutes old and at most 60
 seconds in the future. Use `SDJWTVerifier::new_with_options` to set a
 different window:
@@ -176,6 +178,22 @@ let verifier = SDJWTVerifier::new_with_options(
     SDJWTSerializationFormat::Compact, options,
 ).await?;
 ```
+
+### Validity and required claims
+
+The Verifier checks `exp` and `nbf` on the payload after the Disclosures are
+applied (RFC 9901 §7.1 step 6), so a selectively disclosed `exp` is checked
+too. Which other claims a presentation must carry depends on the application
+(§9.7); name them with `SDJWTVerifierOptions::with_required_claims`, and a
+presentation that lacks one, or withholds its Disclosure, is rejected:
+
+```rust
+let options = SDJWTVerifierOptions::default().with_required_claims(&["exp", "vct"]);
+```
+
+The Verifier does not check an `aud` in the Issuer-signed JWT, because
+`expected_aud` applies only to the Key Binding JWT. If your Issuers set `aud`,
+compare `verified_claims["aud"]` with your own identifier.
 
 ### Claims that are always disclosed
 
@@ -316,9 +334,9 @@ What each Delegate Holder was delegated is in `delegation.delegate_payloads`,
 one entry per link, and is never merged into `verified_claims`, because a
 Delegate Payload is written by a Holder, not by the Issuer.
 `delegation.cnfs` has one entry per link, aligned with `delegate_payloads`:
-the key(s) that link binds, empty for a terminal link. The final KB-JWT is
-verified only when `expected_aud` and `expected_nonce` are given; without
-them it is not checked.
+the key(s) that link binds, empty for a last link of type `kb+sd-jwt`. The
+final KB-JWT is verified only when `expected_aud` and `expected_nonce` are
+given; without them it must only be well-formed.
 
 **Security notes.**
 
@@ -346,6 +364,8 @@ out of the entry. Top-level `iss`, `aud`, `exp`, `nbf` and `cnf`
 must be in plaintext in the payload: the Holder refuses to sign an alternative
 that makes one of them selectively disclosable (RFC 9901 §9.7). Other
 implementations may not, so Verifiers should require every claim their policy depends on.
+`SDJWTVerifierOptions::with_required_claims` covers only the Issuer's claims; check
+`delegation.delegate_payloads` for the others.
 
 By default a new link uses the digest algorithm of the component before it.
 Set `digest_algorithm` in `DelegationOptions` to choose another. The binding
@@ -358,9 +378,9 @@ Choices where the draft is unclear, and limits:
 | Delegate Payload alternatives | Every alternative is a Disclosure, including a single one; a single inline element is still accepted |
 | Claims on a link | `iat`, `aud` and `nonce`; `iat` must not be in the future, with no maximum age |
 | Binding hashes | Computed with the preceding component's `_sd_alg` |
-| Disclosures | Each component's Disclosures are checked on their own |
+| Disclosures | Each component's digests and Disclosures are checked on their own, so two links may carry the same Disclosure |
 | Size | At most 32 links, and 32 alternatives per link |
-| `cnf` | All alternatives of a link either have `cnf` or none has |
+| `cnf` | The Holder signs a link only if all its alternatives have `cnf` or none has. In a received link of type `kb+sd-jwt`, `cnf` is reported in the payload but binds no key |
 
 Not implemented yet:
 

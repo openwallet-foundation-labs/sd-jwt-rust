@@ -76,18 +76,10 @@ fn escape_unicode_chars(s: &str) -> String {
         if c.is_ascii() {
             result.push(c);
         } else {
-            let esc_c = c.escape_unicode().to_string();
-
-            let esc_c_new = match esc_c.chars().count() {
-                6 => esc_c.replace("\\u{", "\\u00").replace('}', ""), // example: \u{de}
-                7 => esc_c.replace("\\u{", "\\u0").replace('}', ""),  // example: \u{980}
-                8 => esc_c.replace("\\u{", "\\u").replace('}', ""),   // example: \u{23f0}
-                _ => {
-                    panic!("unexpected value")
-                }
-            };
-
-            result.push_str(&esc_c_new);
+            // JSON escapes a character above U+FFFF as a surrogate pair.
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                result.push_str(&format!("\\u{unit:04x}"));
+            }
         }
     }
 
@@ -126,5 +118,16 @@ mod tests {
 
         let re = Regex::new(r#"\[".*", "key", test]"#).unwrap();
         assert!(re.is_match(&decoded));
+    }
+
+    #[test]
+    fn non_ascii_characters_are_escaped_as_json() {
+        let value = serde_json::json!("\u{80}é\u{980}中\u{ffff}😀\u{10ffff}");
+        let escaped = escape_unicode_chars(&value.to_string());
+        assert_eq!(
+            escaped,
+            r#""\u0080\u00e9\u0980\u4e2d\uffff\ud83d\ude00\udbff\udfff""#
+        );
+        assert_eq!(serde_json::from_str::<Value>(&escaped).unwrap(), value);
     }
 }
