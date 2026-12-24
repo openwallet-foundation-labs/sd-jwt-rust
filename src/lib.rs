@@ -34,6 +34,11 @@ pub use {
 pub mod crypto_provider;
 #[cfg(feature = "delegate")]
 mod delegate;
+#[cfg(feature = "delegate-transaction-data")]
+pub use delegate::transaction_data::{
+    DelegateFormat, DelegateTransactionData, DelegateTransactionRequest,
+    EncodedDelegateTransaction, TransactionHashing,
+};
 pub mod digest;
 mod disclosure;
 pub mod error;

@@ -22,6 +22,7 @@ aws_lc_rs = ["jsonwebtoken/aws_lc_rs"]
 sync = []
 # Delegate SD-JWT chains (draft-ietf-oauth-delegate-sd-jwt).
 delegate = []
+delegate-transaction-data = ["delegate"]
 
 [dependencies]
 async-trait = "0.1"

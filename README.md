@@ -303,8 +303,11 @@ or delegating again. The index counts the alternatives the link discloses, in
 order, and is the same index as in a Verifier's `delegation.delegate_payloads`.
 `SDJWTVerifier::verify_delegation` lets a Delegate Holder validate a chain it
 received while the last link's alternatives are still open. When presenting a
-chain, `create_presentation` takes an empty `claims_to_disclose`: the
-Disclosures were chosen when delegating.
+chain, `create_presentation` takes an empty `claims_to_disclose` and discloses
+everything the chosen alternative refers to. To leave Disclosures out, pass
+their encoded form to `withhold_disclosures(set)` first. The last link's can
+always be left out, an earlier component's only if the link after it binds
+with `ChainBindingMode::IssuerJwtHash`.
 
 **What a Verifier gets.** `SDJWTVerifier::new` and `new_with_options` reject
 a chain unless the options say `with_delegation(true)`. `verified_claims` always
@@ -339,7 +342,10 @@ Array Disclosure and its nested Disclosures. Pass one entry per alternative
 to `holder.delegate_with_disclosures(entries, aud, nonce, options)`. The
 Holder preserves the original encodings and checks each alternative's
 references before signing. To withhold an optional nested Disclosure, leave it
-out of the entry. Verifiers should require every claim their policy depends on.
+out of the entry. Top-level `iss`, `aud`, `exp`, `nbf` and `cnf`
+must be in plaintext in the payload: the Holder refuses to sign an alternative
+that makes one of them selectively disclosable (RFC 9901 §9.7). Other
+implementations may not, so Verifiers should require every claim their policy depends on.
 
 By default a new link uses the digest algorithm of the component before it.
 Set `digest_algorithm` in `DelegationOptions` to choose another. The binding
@@ -359,8 +365,56 @@ Choices where the draft is unclear, and limits:
 Not implemented yet:
 
 - Chains in the JSON serialization (they are rejected).
-- The OpenID4VP `transaction_data` profile.
 - Delegation-policy claims.
+
+### OpenID4VP delegation transactions
+
+The `delegate-transaction-data` feature, which also enables `delegate`, creates
+a delegation from OpenID4VP `transaction_data`, as described in
+[Delegate SD-JWT §7.1](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-delegate-sd-jwt-00#section-7.1).
+The library signs and checks the delegation; exchanging the OpenID4VP request
+and response is up to the application.
+
+The Delegate Holder asks for the delegation. It builds a
+`DelegateTransactionData` from the credential query IDs, the format and a
+`DelegateDisclosure`, sends `encode()?.as_str()` in `transaction_data`, and
+keeps the encoded transaction to check the response:
+
+```rust
+// Both sides: the transactions for one credential query.
+let request = DelegateTransactionRequest {
+    credential_id: "vehicle_registration".into(),
+    transactions: vec![EncodedDelegateTransaction::parse(encoded)?],
+    transaction_hashing: TransactionHashing::OpenId4Vp,
+};
+// The Holder shows the user what it is asked to sign, with nested Disclosures resolved.
+let payloads = request.delegate_payloads()?;
+// The Holder signs the delegation.
+let chain = holder.delegate_from_transaction_data(
+    &request, client_id.clone(), nonce.clone(), options,
+).await?;
+// The Delegate Holder checks it against the request it sent.
+let verified = SDJWTVerifier::verify_delegation_from_transaction_data(
+    verifier, chain, client_id, nonce, &request, Default::default(),
+).await?;
+```
+
+The Holder chooses which Issuer Disclosures to forward in `options`; by default
+all of them are. The Delegate Holder must also check that the last entry of
+`delegation.cnfs` is its own key.
+
+- Every nested digest in a requested payload must have its Disclosure in the
+  request. The response may contain extra decoy digests in `delegate_payload`.
+- `DsdJwtKb` requires a `cnf` with a public JWK; `DsdJwt` allows a link with or
+  without one. All alternatives of a link use the same digest algorithm, and
+  either all have `cnf` or none has.
+- The Holder uses a digest algorithm that every transaction allows. A
+  transaction that lists none allows only SHA-256.
+- With `TransactionHashing::OpenId4Vp`, the Holder also hashes the encoded
+  transactions as in
+  [OpenID4VP B.3.3.1](https://openid.net/specs/openid-4-verifiable-presentations-1_0.html#section-b.3.3.1),
+  and the Delegate Holder checks the hashes in any order. With `Disabled`, only
+  the requested Disclosures are compared with the signed link.
 
 ## Repository structure
 

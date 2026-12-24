@@ -238,7 +238,7 @@ impl SDJWTVerifier {
                 ));
             }
             verifier
-                .verify_chain(chain, false, key_binding, &options)
+                .verify_chain(&chain, false, key_binding, &options)
                 .await?;
             return Ok(verifier);
         }
@@ -271,6 +271,60 @@ impl SDJWTVerifier {
         serialization_format: SDJWTSerializationFormat,
         options: SDJWTVerifierOptions,
     ) -> Result<Self> {
+        Self::receive_chain(
+            signature_verifier,
+            dsd_jwt,
+            expected_aud,
+            expected_nonce,
+            serialization_format,
+            options,
+        )
+        .await
+        .map(|(verified, _)| verified)
+    }
+
+    /// Verify a compact delegation and match its final link to the original request.
+    #[cfg(feature = "delegate-transaction-data")]
+    pub async fn verify_delegation_from_transaction_data(
+        signature_verifier: Box<dyn SDJWTSignatureVerifier>,
+        dsd_jwt: String,
+        expected_aud: String,
+        expected_nonce: String,
+        request: &crate::DelegateTransactionRequest,
+        options: SDJWTVerifierOptions,
+    ) -> Result<Self> {
+        if expected_aud.is_empty() || expected_nonce.is_empty() {
+            return Err(Error::InvalidInput(
+                "Expected a delegation audience and nonce".into(),
+            ));
+        }
+        let (verified, chain) = Self::receive_chain(
+            signature_verifier,
+            dsd_jwt,
+            Some(expected_aud),
+            Some(expected_nonce),
+            SDJWTSerializationFormat::Compact,
+            options,
+        )
+        .await?;
+        request.check_link(
+            chain
+                .links
+                .last()
+                .ok_or_else(|| Error::InvalidInput("Missing delegation link".into()))?,
+        )?;
+        Ok(verified)
+    }
+
+    #[cfg(feature = "delegate")]
+    async fn receive_chain(
+        signature_verifier: Box<dyn SDJWTSignatureVerifier>,
+        dsd_jwt: String,
+        expected_aud: Option<String>,
+        expected_nonce: Option<String>,
+        serialization_format: SDJWTSerializationFormat,
+        options: SDJWTVerifierOptions,
+    ) -> Result<(Self, DelegationChain)> {
         Self::require_aud_nonce_pair(&expected_aud, &expected_nonce)?;
         if serialization_format != SDJWTSerializationFormat::Compact {
             return Err(Error::InvalidInput(
@@ -289,9 +343,9 @@ impl SDJWTVerifier {
             ));
         }
         verifier
-            .verify_chain(chain, true, expected_aud.zip(expected_nonce), &options)
+            .verify_chain(&chain, true, expected_aud.zip(expected_nonce), &options)
             .await?;
-        Ok(verifier)
+        Ok((verifier, chain))
     }
 
     fn require_aud_nonce_pair(
@@ -351,7 +405,7 @@ impl SDJWTVerifier {
     #[cfg(feature = "delegate")]
     async fn verify_chain(
         &mut self,
-        chain: DelegationChain,
+        chain: &DelegationChain,
         open: bool,
         key_binding: Option<(String, String)>,
         options: &SDJWTVerifierOptions,
@@ -692,7 +746,7 @@ impl<'a> DisclosureResolver<'a> {
         self.resolve(payload)
     }
 
-    fn resolve(&mut self, value: &Value) -> Result<Value> {
+    pub(crate) fn resolve(&mut self, value: &Value) -> Result<Value> {
         let Some(depth) = self.delegate_depth else {
             return self.unpack_disclosed_claims(value);
         };
