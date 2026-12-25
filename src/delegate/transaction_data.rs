@@ -114,6 +114,7 @@ impl DelegateTransactionData {
         )
     }
 
+    /// Checks each field on its own; whether the transaction can be signed is checked when it is encoded.
     pub fn validate(&self) -> Result<()> {
         if self.credential_ids.is_empty() || self.credential_ids.iter().any(String::is_empty) {
             return Err(invalid("missing credential IDs"));
@@ -129,13 +130,15 @@ impl DelegateTransactionData {
         Ok(())
     }
 
+    /// Fails if [`crate::SDJWTHolder`] could not sign the transaction.
     pub fn encode(&self) -> Result<EncodedDelegateTransaction> {
         self.validate()?;
         let bytes = serde_json::to_vec(self).map_err(|_| invalid("cannot serialize"))?;
-        Ok(EncodedDelegateTransaction {
+        EncodedDelegateTransaction {
             encoded: base64url_encode(&bytes),
             transaction: self.clone(),
-        })
+        }
+        .if_signable()
     }
 
     fn allows(&self, algorithm: Algorithm) -> bool {
@@ -154,6 +157,8 @@ pub struct EncodedDelegateTransaction {
 }
 
 impl EncodedDelegateTransaction {
+    /// Fails if the transaction is malformed or [`crate::SDJWTHolder`] could not sign it, for example
+    /// because a nested Disclosure is missing.
     pub fn parse(encoded: impl Into<String>) -> Result<Self> {
         let encoded = encoded.into();
         let bytes = base64url_decode(&encoded).map_err(|_| invalid("invalid base64url"))?;
@@ -164,10 +169,22 @@ impl EncodedDelegateTransaction {
         let transaction: DelegateTransactionData =
             serde_json::from_slice(&bytes).map_err(|_| invalid("invalid transaction object"))?;
         transaction.validate()?;
-        Ok(Self {
+        Self {
             encoded,
             transaction,
-        })
+        }
+        .if_signable()
+    }
+
+    /// Prepares a request for this transaction alone, as signing would.
+    fn if_signable(self) -> Result<Self> {
+        let request = DelegateTransactionRequest {
+            credential_id: self.transaction.credential_ids[0].clone(),
+            transactions: vec![self.clone()],
+            transaction_hashing: TransactionHashing::Disabled,
+        };
+        request.prepare(None)?;
+        Ok(self)
     }
 
     pub fn as_str(&self) -> &str {
@@ -402,8 +419,7 @@ mod tests {
         assert!(request.prepare(Some(Algorithm::Sha512)).is_err());
         let mut wrong = data.clone();
         wrong.format = DelegateFormat::DsdJwtKb;
-        request.transactions[0] = wrong.encode().unwrap();
-        assert!(request.prepare(None).is_err());
+        assert!(wrong.encode().is_err());
         request.transactions[0] = data
             .with_hash_algorithms(vec!["unknown".into(), "sha-512".into()])
             .unwrap()

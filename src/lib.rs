@@ -10,7 +10,7 @@ use crate::utils::{
 
 pub use async_trait::async_trait;
 #[cfg(feature = "delegate")]
-pub use delegate::{ChainBindingMode, DelegateDisclosure, DelegationOptions};
+pub use delegate::{ChainBindingMode, ClaimsToForward, DelegateDisclosure, DelegationOptions};
 use error::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -45,6 +45,7 @@ pub mod error;
 pub mod holder;
 pub mod issuer;
 mod processing;
+mod selection;
 #[cfg(feature = "sync")]
 pub mod sync;
 pub mod utils;

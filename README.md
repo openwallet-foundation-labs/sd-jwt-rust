@@ -241,19 +241,44 @@ disclosable, which §9.7 permits, is not supported. If the claims carry a `cnf`
 with a `jwk` and `holder_key` is passed too, the two must be the same key;
 only the key parameters are compared, not members such as `kid` or `alg`.
 
-### Optional claims in a presentation
+`exp`, `nbf` and `iat` must be numbers (RFC 7519 §4.1). The Issuer does not sign
+anything else, nor does the Holder in extra claims of a Key Binding JWT or in a
+Delegate Payload.
 
-`SDJWTHolder::create_presentation` fails if `claims_to_disclose` names a claim
-the SD-JWT does not carry. To disclose a claim only when it is there, give it
-the value `"optional"` instead of `true`:
+### Choosing the claims to disclose
+
+`SDJWTHolder::create_presentation` takes the claims to disclose by name:
 
 ```rust
-let claims_to_disclose = json!({"given_name": true, "nickname": "optional"});
+let claims_to_disclose = json!({
+    "given_name": true,
+    "nickname": "optional",
+    "address": {"country": true},
+    "nationalities": [false, true]
+});
 ```
 
-For an array claim, give one entry per element, such as
-`{"nationalities": [false, true]}` to disclose only the second. Positions refer
-to the array as a Verifier sees it, so decoy digests are not counted.
+| Value | Meaning |
+|---|---|
+| `true` | Disclose the claim. It is an error if the SD-JWT does not carry it. Selectively disclosable claims inside it stay undisclosed |
+| `"optional"` | Disclose the claim if the SD-JWT carries it |
+| An object or array | Disclose the claim and what is asked for inside it. It must be of the same type as the claim |
+| `false` | Withhold the claim. It is an error if the Issuer always discloses it |
+| `null` | The same as leaving the claim out |
+
+Any other value, such as a number or another text, is an `Error::InvalidInput`.
+
+An array has one entry per element, so the example discloses only the second
+nationality. Positions refer to the array as a Verifier sees it, so decoy
+digests are not counted. `null` stands for an element there is nothing to say
+about.
+
+If all that is asked for inside an object or array is `"optional"`, nothing
+needs to be there. If none of it is, the object or array is not disclosed either.
+
+A Key Binding JWT needs the Holder's key in the presentation. If the Issuer made
+`cnf` or a part of it selectively disclosable, disclose all of it; otherwise the
+Holder signs nothing and returns an `Error::InvalidInput`.
 
 ### Extra claims in the Key Binding JWT
 
@@ -344,10 +369,11 @@ it will change with the draft.
 async fn delegate_present_verify() -> Result<()> {
     // `signature_verifier()` returns a signature verifier that trusts the Issuer's key.
 
-    // Holder: delegate to the key in `cnf`. `None, None` forwards every Issuer Disclosure.
+    // Holder: delegate to the key in `cnf`, and forward the Issuer Disclosure of `given_name`.
     let mut holder = SDJWTHolder::new(signature_verifier(), Some(holder_signer), sd_jwt, SDJWTSerializationFormat::Compact).await?;
     let payload = json!({"scope": "read", "cnf": {"jwk": delegate_jwk}});
-    let chain = holder.delegate(vec![payload], link_aud.clone(), link_nonce.clone(), None, None, ChainBindingMode::SdHash).await?;
+    let claims = ClaimsToForward::Selected(json!({"given_name": true}).as_object().unwrap().clone());
+    let chain = holder.delegate(vec![payload], link_aud.clone(), link_nonce.clone(), claims, None, ChainBindingMode::SdHash).await?;
 
     // Delegate Holder: verify the received chain and that it binds its own key.
     let received = SDJWTVerifier::verify_delegation(signature_verifier(), chain.clone(), Some(link_aud), Some(link_nonce), SDJWTSerializationFormat::Compact, SDJWTVerifierOptions::default()).await?;
@@ -411,8 +437,11 @@ given; without them it must only be well-formed. Its claims are in
   then apply the restrictions it finds in `delegation.delegate_payloads`.
 - A link carries every claim a Key Binding JWT verifier checks, so a verifier
   must tell the two apart by `typ`. This library does.
-- `delegate(.., claims_to_disclose: None, ..)` forwards every Issuer
-  Disclosure the Holder has.
+- By default a first delegation forwards no Issuer Disclosure. Pass
+  `ClaimsToForward::Selected(claims)` to choose claims as in
+  `create_presentation`, or `ClaimsToForward::All` for every Disclosure the
+  Holder has. A later delegation forwards all that is in the chain, except
+  `drop_disclosures`.
 
 ### Prepared Delegate Disclosures
 
@@ -481,11 +510,14 @@ let verified = SDJWTVerifier::verify_delegation_from_transaction_data(
 ```
 
 The Holder chooses which Issuer Disclosures to forward in `options`; by default
-all of them are. The Delegate Holder must also check that the last entry of
+none are. The Delegate Holder must also check that the last entry of
 `delegation.cnfs` is its own key.
 
-- Every nested digest in a requested payload must have its Disclosure in the
-  request. The response may contain extra decoy digests in `delegate_payload`.
+- `encode` and `EncodedDelegateTransaction::parse` refuse a transaction that
+  this library's Holder would not sign, so that a user is not asked about it.
+  Every nested digest in the payload must have its Disclosure in the
+  transaction, so decoy digests are refused there. The response may contain
+  extra decoy digests in `delegate_payload`.
 - `DsdJwtKb` requires a `cnf` with a public JWK; `DsdJwt` allows a link with or
   without one. All alternatives of a link use the same digest algorithm, and
   either all have `cnf` or none has.

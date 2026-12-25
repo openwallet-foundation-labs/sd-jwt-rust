@@ -175,9 +175,7 @@ function loadSettings(dir, override) {
 // A `holder_disclosed_claims` value becomes a PresentationFrame leaf/subtree.
 // `true` discloses a leaf; a non-empty array/object recurses; everything else
 // (false, null, empty array/object, sd-jwt-python's `None`/`{}` idiom) means
-// "don't disclose" - matching sd-jwt-rust's holder::select_disclosures, which
-// only recognizes Bool(true)/Number/String as "disclose" and non-empty
-// Array/Object as "recurse".
+// "don't disclose" - matching nothing_as_null in src/types/specification.rs.
 function toPresentationFrame(v) {
     if (v === true) return true;
     if (Array.isArray(v)) {

@@ -8,14 +8,14 @@ mod disclosure;
 #[cfg(feature = "delegate-transaction-data")]
 pub(crate) mod transaction_data;
 use crate::error::{Error, Result, SDJWTComponent};
-use crate::utils::jwt_payload_decode;
+use crate::utils::{check_numeric_dates, jwt_payload_decode};
 use crate::{
     SDJWTCommon, SDJWTDigestAlgorithm, CNF_KEY, COMBINED_SERIALIZATION_FORMAT_SEPARATOR,
     DELEGATE_PAYLOAD_KEY, DIGEST_ALG_KEY, ISSUER_JWT_HASH_KEY, JWT_SEPARATOR, KB_DIGEST_KEY,
     KB_SD_JWT_KB_TYP_HEADER, KB_SD_JWT_TYP_HEADER, MAX_DELEGATE_ALTERNATIVES, MAX_DELEGATION_DEPTH,
     SD_LIST_PREFIX,
 };
-pub use disclosure::{DelegateDisclosure, DelegationOptions};
+pub use disclosure::{ClaimsToForward, DelegateDisclosure, DelegationOptions};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -247,6 +247,7 @@ fn build_alternatives(
         let object = resolve_payload(&payload, algorithm, &nested, &mut seen, &mut used)?;
         check_used(&nested, &used)?;
         check_critical_claims(&payload, &object)?;
+        check_numeric_dates(&object).map_err(|e| Error::InvalidDelegatePayload(e.to_string()))?;
         if require_complete && nested.len() != used.len() {
             return Err(Error::InvalidDelegatePayload(
                 "Missing requested nested Disclosure".into(),

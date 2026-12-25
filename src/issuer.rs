@@ -17,7 +17,7 @@ use crate::crypto_provider::{self, SDJWTSigner};
 use crate::digest::SDJWTDigestAlgorithm;
 use crate::disclosure::SDJWTDisclosure;
 use crate::error::Error;
-use crate::utils::{base64url_encode, generate_salt};
+use crate::utils::{base64url_encode, check_numeric_dates, generate_salt};
 use crate::{
     SDJWTCommon, SDJWTSerializationFormat, CNF_KEY, COMBINED_SERIALIZATION_FORMAT_SEPARATOR,
     DIGEST_ALG_KEY, JWK_KEY, SD_DIGESTS_KEY, SD_LIST_PREFIX,
@@ -181,7 +181,7 @@ impl SDJWTIssuer {
     /// Issues a SD-JWT.
     ///
     /// # Arguments
-    /// * `user_claims` - The claims to be included in the SD-JWT.
+    /// * `user_claims` - The claims to be included in the SD-JWT. `exp`, `nbf` and `iat` must be numbers.
     /// * `sd_strategy` - The strategy to be used to determine which claims to be selectively disclosed. See [ClaimsForSelectiveDisclosureStrategy] for more details.
     /// * `holder_key` - The key used to sign the SD-JWT. If not provided, no key binding is added to the SD-JWT.
     /// * `add_decoy_claims` - If true, decoy claims are added to the SD-JWT.
@@ -206,6 +206,9 @@ impl SDJWTIssuer {
         self.reject_paths_into_revealed_claims(&sd_strategy)?;
 
         SDJWTCommon::check_for_sd_claim(&user_claims)?;
+        if let Some(claims) = user_claims.as_object() {
+            check_numeric_dates(claims)?;
+        }
 
         self.reset();
         self.inner = inner;
@@ -246,6 +249,9 @@ impl SDJWTIssuer {
             return Err(Error::InvalidInput(
                 "An SD-JWT+KB cannot be co-signed".to_string(),
             ));
+        }
+        if let Some(payload) = &parsed.unverified_input_sd_jwt_payload {
+            check_numeric_dates(payload)?;
         }
         // Edit the raw JSON so members this library does not model are kept.
         let mut general_json: Value = serde_json::from_str(general_json_sd_jwt)

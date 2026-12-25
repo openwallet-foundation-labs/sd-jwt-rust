@@ -78,11 +78,23 @@ pub(super) fn decode(raw: &str) -> Result<Value> {
     }
 }
 
+/// Which Issuer Disclosures a first delegation forwards.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ClaimsToForward {
+    /// No Disclosure: the chain shows only the claims the Issuer always discloses.
+    #[default]
+    None,
+    /// The Disclosures of these claims, chosen as in [`crate::SDJWTHolder::create_presentation`].
+    Selected(Map<String, Value>),
+    /// Every Disclosure the Holder has.
+    All,
+}
+
 /// Options for a new delegation link.
 #[derive(Default)]
 pub struct DelegationOptions {
-    /// First delegation only: which Issuer claims to disclose.
-    pub claims_to_disclose: Option<Map<String, Value>>,
+    /// First delegation only: which Issuer Disclosures to forward.
+    pub claims_to_disclose: ClaimsToForward,
     /// Re-delegation only: Disclosures to remove from the chain.
     pub drop_disclosures: Option<HashSet<String>>,
     pub binding_mode: ChainBindingMode,

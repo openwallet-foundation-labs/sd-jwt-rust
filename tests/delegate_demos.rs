@@ -20,11 +20,11 @@ use rstest::rstest;
 use sd_jwt_rs::error::{Error, Result, SDJWTComponent};
 use sd_jwt_rs::issuer::ClaimsForSelectiveDisclosureStrategy;
 use sd_jwt_rs::{
-    async_trait, ChainBindingMode, SDJWTDigestAlgorithm, SDJWTHolder, SDJWTIssuer, SDJWTKeyRequest,
-    SDJWTKeyWithAlg, SDJWTSerializationFormat, SDJWTSignaturePolicy, SDJWTSignatureRole,
-    SDJWTSignatureVerifier, SDJWTSignatureVerifierBuiltin, SDJWTSigner, SDJWTSignerBuiltin,
-    SDJWTVerifier, SDJWTVerifierOptions, DEFAULT_SIGNING_ALG, MAX_DELEGATE_ALTERNATIVES,
-    MAX_DELEGATION_DEPTH,
+    async_trait, ChainBindingMode, ClaimsToForward, SDJWTDigestAlgorithm, SDJWTHolder, SDJWTIssuer,
+    SDJWTKeyRequest, SDJWTKeyWithAlg, SDJWTSerializationFormat, SDJWTSignaturePolicy,
+    SDJWTSignatureRole, SDJWTSignatureVerifier, SDJWTSignatureVerifierBuiltin, SDJWTSigner,
+    SDJWTSignerBuiltin, SDJWTVerifier, SDJWTVerifierOptions, DEFAULT_SIGNING_ALG,
+    MAX_DELEGATE_ALTERNATIVES, MAX_DELEGATION_DEPTH,
 };
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -161,18 +161,24 @@ async fn holder(sd_jwt: String, kb_pem: Option<&str>) -> SDJWTHolder {
         .unwrap()
 }
 
+/// Forwards every Disclosure not in `drop_disclosures`.
 async fn delegate_with(
     holder: &mut SDJWTHolder,
     payloads: Vec<Value>,
     drop_disclosures: Option<HashSet<String>>,
     binding_mode: ChainBindingMode,
 ) -> String {
+    let claims_to_disclose = if holder.is_delegated() {
+        ClaimsToForward::None
+    } else {
+        ClaimsToForward::All
+    };
     holder
         .delegate(
             payloads,
             LINK_AUD.to_owned(),
             LINK_NONCE.to_owned(),
-            None,
+            claims_to_disclose,
             drop_disclosures,
             binding_mode,
         )
@@ -1052,7 +1058,7 @@ async fn cnf_on_a_terminal_typ_binds_no_key() {
             vec![terminal_payload("b")],
             LINK_AUD.into(),
             LINK_NONCE.into(),
-            None,
+            ClaimsToForward::None,
             None,
             ChainBindingMode::SdHash,
         )
@@ -1935,7 +1941,7 @@ async fn delegate_refuses_too_many_alternatives() {
             alternatives(MAX_DELEGATE_ALTERNATIVES + 1),
             LINK_AUD.to_owned(),
             LINK_NONCE.to_owned(),
-            None,
+            ClaimsToForward::None,
             None,
             ChainBindingMode::SdHash,
         )
@@ -2193,7 +2199,7 @@ async fn added_issuer_disclosure_breaks_sd_hash() {
             vec![bound_payload("a")],
             LINK_AUD.to_owned(),
             LINK_NONCE.to_owned(),
-            Some(as_map(json!({"given_name": true}))),
+            ClaimsToForward::Selected(as_map(json!({"given_name": true}))),
             None,
             ChainBindingMode::SdHash,
         )
@@ -2584,7 +2590,7 @@ async fn narrowing_refuses_a_disclosure_that_matches_no_alternative() {
             vec![terminal_payload("c")],
             LINK_AUD.to_owned(),
             LINK_NONCE.to_owned(),
-            None,
+            ClaimsToForward::None,
             None,
             ChainBindingMode::SdHash,
         )
@@ -2609,7 +2615,7 @@ async fn delegate_needs_a_cnf_jwk_before_it() {
             vec![bound_payload("a")],
             LINK_AUD.to_owned(),
             LINK_NONCE.to_owned(),
-            None,
+            ClaimsToForward::None,
             None,
             ChainBindingMode::SdHash,
         )
@@ -2642,7 +2648,7 @@ async fn delegate_needs_a_cnf_jwk_before_it() {
             vec![terminal_payload("c")],
             LINK_AUD.to_owned(),
             LINK_NONCE.to_owned(),
-            None,
+            ClaimsToForward::None,
             None,
             ChainBindingMode::SdHash,
         )
@@ -2870,7 +2876,7 @@ async fn transaction_alternatives_require_the_requested_disclosures() {
     let request = DelegateTransactionRequest {
         credential_id: "car".into(),
         transactions: vec![
-            make(DelegateDisclosure::from_encoded(outer.clone(), vec![nested]).unwrap()),
+            make(DelegateDisclosure::from_encoded(outer, vec![nested]).unwrap()),
             make(DelegateDisclosure::new(terminal_payload("B")).unwrap()),
         ],
         transaction_hashing: TransactionHashing::Disabled,
@@ -2913,16 +2919,6 @@ async fn transaction_alternatives_require_the_requested_disclosures() {
     )
     .await;
     assert_transaction_mismatch(answers_another_request);
-    partial.transactions[0] = make(DelegateDisclosure::from_encoded(outer, vec![]).unwrap());
-    assert!(alice
-        .delegate_from_transaction_data(
-            &partial,
-            LINK_AUD.into(),
-            LINK_NONCE.into(),
-            Default::default()
-        )
-        .await
-        .is_err());
     let mut wrong = request.clone();
     wrong.credential_id = "other".into();
     assert!(alice
@@ -3227,10 +3223,7 @@ async fn request_shows_the_payloads_that_are_signed(
     let mut request = DelegateTransactionRequest {
         credential_id: "car".into(),
         transactions: vec![
-            make(
-                DelegateDisclosure::from_encoded(outer.clone(), vec![address.clone(), city, item])
-                    .unwrap(),
-            ),
+            make(DelegateDisclosure::from_encoded(outer, vec![address, city, item]).unwrap()),
             make(DelegateDisclosure::new(terminal_payload("B")).unwrap()),
         ],
         transaction_hashing: TransactionHashing::OpenId4Vp,
@@ -3264,7 +3257,8 @@ async fn request_shows_the_payloads_that_are_signed(
     .await
     .unwrap();
     assert_eq!(verified.delegation.unwrap().delegate_payloads[0], shown);
-    request.transactions[0] = make(DelegateDisclosure::from_encoded(outer, vec![address]).unwrap());
+    // Each transaction can be signed, but not both in one link: only one has a `cnf`.
+    request.transactions[0] = make(DelegateDisclosure::new(bound_payload("A")).unwrap());
     assert!(request.delegate_payloads().is_err());
 }
 
@@ -3482,7 +3476,7 @@ async fn delegation_from_a_selectively_disclosed_cnf() {
             vec![bound_payload("a")],
             LINK_AUD.to_owned(),
             LINK_NONCE.to_owned(),
-            Some(Map::new()),
+            ClaimsToForward::None,
             None,
             ChainBindingMode::IssuerJwtHash,
         )

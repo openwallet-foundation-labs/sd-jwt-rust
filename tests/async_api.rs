@@ -576,9 +576,12 @@ fn error_without_holder_key(key_binding: bool) -> Error {
             )
             .await
             .unwrap();
-        let presentation = present(sd_jwt, &[K1], COMPACT, key_binding).await.unwrap();
-        // With Key Binding, a KB-JWT follows the last `~`.
-        assert_eq!(!presentation.ends_with('~'), key_binding);
+        let mut presentation = present(sd_jwt, &[K1], COMPACT, false).await.unwrap();
+        if key_binding {
+            // This Holder does not sign one here, so it comes from another presentation.
+            let bound = presented_by_k1(COMPACT);
+            presentation.push_str(bound.rsplit('~').next().unwrap());
+        }
         let verifier = Box::new(builtin_verifier(&[K1]));
         verify(verifier, presentation, COMPACT, Default::default()).await
     })
