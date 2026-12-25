@@ -241,19 +241,36 @@ disclosable, which §9.7 permits, is not supported. If the claims carry a `cnf`
 with a `jwk` and `holder_key` is passed too, the two must be the same key;
 only the key parameters are compared, not members such as `kid` or `alg`.
 
-### Optional claims in a presentation
+### Choosing the claims to disclose
 
-`SDJWTHolder::create_presentation` fails if `claims_to_disclose` names a claim
-the SD-JWT does not carry. To disclose a claim only when it is there, give it
-the value `"optional"` instead of `true`:
+`SDJWTHolder::create_presentation` takes the claims to disclose by name:
 
 ```rust
-let claims_to_disclose = json!({"given_name": true, "nickname": "optional"});
+let claims_to_disclose = json!({
+    "given_name": true,
+    "nickname": "optional",
+    "address": {"country": true},
+    "nationalities": [false, true]
+});
 ```
 
-For an array claim, give one entry per element, such as
-`{"nationalities": [false, true]}` to disclose only the second. Positions refer
-to the array as a Verifier sees it, so decoy digests are not counted.
+| Value | Meaning |
+|---|---|
+| `true` | Disclose the claim. It is an error if the SD-JWT does not carry it. Selectively disclosable claims inside it stay undisclosed |
+| `"optional"` | Disclose the claim if the SD-JWT carries it |
+| An object or array | Disclose the claim and what is asked for inside it. It must be of the same type as the claim |
+| `false` | Withhold the claim. It is an error if the Issuer always discloses it |
+| `null` | The same as leaving the claim out |
+
+Any other value, such as a number or another text, is an `Error::InvalidInput`.
+
+An array has one entry per element, so the example discloses only the second
+nationality. Positions refer to the array as a Verifier sees it, so decoy
+digests are not counted. `null` stands for an element there is nothing to say
+about.
+
+If all that is asked for inside an object or array is `"optional"`, nothing
+needs to be there. If none of it is, the object or array is not disclosed either.
 
 ### Extra claims in the Key Binding JWT
 

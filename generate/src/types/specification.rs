@@ -27,24 +27,28 @@ impl Specification {
             return;
         }
 
-        let res = replace_empty_items(&serde_json::Value::Object(self.holder_disclosed_claims.clone()));
+        let res = nothing_as_null(&serde_json::Value::Object(self.holder_disclosed_claims.clone()));
         self.holder_disclosed_claims = res.as_object().unwrap().clone();
     }
 }
 
-fn replace_empty_items(m: &serde_json::Value) -> serde_json::Value {
+/// Python reads empty objects and arrays as "do not disclose"; `None` in YAML is a text.
+fn nothing_as_null(m: &serde_json::Value) -> serde_json::Value {
     match m {
         serde_json::Value::Array(arr) if (arr.is_empty()) => {
-            serde_json::Value::Bool(false)
+            serde_json::Value::Null
         }
         serde_json::Value::Object(obj) if (obj.is_empty()) => {
-            serde_json::Value::Bool(false)
+            serde_json::Value::Null
+        }
+        serde_json::Value::String(text) if (text == "None") => {
+            serde_json::Value::Null
         }
         serde_json::Value::Array(arr) => {
             let mut result = Vec::new();
 
             for value in arr {
-                result.push(replace_empty_items(value));
+                result.push(nothing_as_null(value));
             }
 
             serde_json::Value::Array(result)
@@ -53,7 +57,7 @@ fn replace_empty_items(m: &serde_json::Value) -> serde_json::Value {
             let mut result = serde_json::Map::new();
 
             for (key, value) in obj {
-                result.insert(key.clone(), replace_empty_items(value));
+                result.insert(key.clone(), nothing_as_null(value));
             }
 
             serde_json::Value::Object(result)

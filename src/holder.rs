@@ -21,28 +21,10 @@ use crate::{
     delegate::{self, ChainBindingMode, ChainLink, DelegationChain},
     DELEGATE_PAYLOAD_KEY, DIGEST_ALG_KEY, ISSUER_JWT_HASH_KEY, MAX_DELEGATION_DEPTH,
 };
-use crate::{
-    COMBINED_SERIALIZATION_FORMAT_SEPARATOR, KB_DIGEST_KEY, KB_JWT_TYP_HEADER, SD_DIGESTS_KEY,
-    SD_LIST_PREFIX,
-};
-
-/// As a value in `claims_to_disclose`: disclose the claim if the SD-JWT
-/// carries it, skip it otherwise.
-const OPTIONAL_CLAIM_MARKER: &str = "optional";
+use crate::{COMBINED_SERIALIZATION_FORMAT_SEPARATOR, KB_DIGEST_KEY, KB_JWT_TYP_HEADER};
 
 /// The Key Binding JWT claims the library sets itself (RFC 9901 §4.3).
 const RESERVED_KB_CLAIMS: [&str; 4] = ["iat", "aud", "nonce", KB_DIGEST_KEY];
-
-/// Whether an entry of an array in `claims_to_disclose` asks for the array
-/// element at its position: `true`, or the optional marker (an element at a
-/// position that exists is always there to disclose).
-fn is_disclose_request(claim_to_disclose: &Value) -> bool {
-    match claim_to_disclose {
-        Value::Bool(disclose) => *disclose,
-        Value::String(marker) => marker == OPTIONAL_CLAIM_MARKER,
-        _ => false,
-    }
-}
 
 pub struct SDJWTHolder {
     sd_jwt_engine: SDJWTCommon,
@@ -229,17 +211,25 @@ impl SDJWTHolder {
     /// Create a presentation based on the SD JWT provided by issuer.
     ///
     /// # Arguments
-    /// * `claims_to_disclose` - Claims to disclose in the presentation. A claim
-    ///   whose value is `true` must exist in the SD-JWT; one whose value is the
-    ///   string `"optional"` is disclosed if the SD-JWT carries it and skipped
-    ///   otherwise. In an array, `"optional"` discloses the element at its
-    ///   position, like `true`; positions do not count decoy digests. For a delegated
-    ///   SD-JWT it must be empty; use `withhold_disclosures` instead.
+    /// * `claims_to_disclose` - Claims to disclose in the presentation, by name. For each:
+    ///   * `true` - Disclose the claim; it must exist. Selectively disclosable claims inside it are not disclosed.
+    ///   * `"optional"` - Disclose the claim if the SD-JWT carries it.
+    ///   * An object or array - Disclose the claim, which must be of the same type, and what is asked for
+    ///     inside it. An array has one entry per element, not counting decoy digests. If all that is asked
+    ///     for inside is `"optional"`, nothing needs to be there: without a match the claim is skipped.
+    ///   * `false` - Withhold the claim; an error if the Issuer always discloses it.
+    ///   * `null` - The same as leaving the claim out: it is only in the presentation if the Issuer always discloses it.
+    ///
+    ///   For a delegated SD-JWT it must be empty; use `withhold_disclosures` instead.
     /// * `nonce` - Nonce to be used in the key-binding JWT
     /// * `aud` - Audience to be used in the key-binding JWT
     ///
     /// # Returns
     /// * `String` - Presentation in the format specified by `serialization_format` in the constructor. It can be either compact or json.
+    ///
+    /// # Errors
+    /// * `InvalidState` - If a requested claim does not exist
+    /// * `InvalidInput` - If `claims_to_disclose` has another value, does not fit the SD-JWT, or withholds a claim that is always disclosed
     pub async fn create_presentation(
         &mut self,
         claims_to_disclose: Map<String, Value>,
@@ -307,7 +297,7 @@ impl SDJWTHolder {
             }
             return self.create_chain_presentation(nonce, aud).await;
         }
-        self.hs_disclosures = self.select_disclosures(&self.sd_jwt_payload, claims_to_disclose)?;
+        self.hs_disclosures = self.select_disclosures(&claims_to_disclose)?;
 
         if let (Some(nonce), Some(aud)) = (nonce, aud) {
             self.serialized_key_binding_jwt = self.create_key_binding_jwt(nonce, aud).await?;
@@ -361,111 +351,15 @@ impl SDJWTHolder {
         }
     }
 
-    fn select_disclosures(
-        &self,
-        sd_jwt_claims: &Map<String, Value>,
-        claims_to_disclose: Map<String, Value>,
-    ) -> Result<Vec<String>> {
-        let mut hash_to_disclosure = Vec::new();
-        let default_list = Vec::new();
-        let sd_map: HashMap<&str, (&Value, &str)> = sd_jwt_claims
-            .get(SD_DIGESTS_KEY)
-            .and_then(Value::as_array)
-            .unwrap_or(&default_list)
-            .iter()
-            .filter_map(|digest| {
-                let digest = digest.as_str()?;
-                let disclosure = self.sd_jwt_engine.hash_to_decoded_disclosure.get(digest)?;
-                let key = disclosure[1].as_str()?;
-                Some((key, (&disclosure[2], digest)))
-            })
-            .collect(); //TODO split to 2 maps
-        for (key_to_disclose, value_to_disclose) in claims_to_disclose {
-            match value_to_disclose {
-                Value::String(marker)
-                    if marker == OPTIONAL_CLAIM_MARKER
-                        && !sd_map.contains_key(key_to_disclose.as_str())
-                        && !sd_jwt_claims.contains_key(&key_to_disclose) =>
-                {
-                    // An optional claim the SD-JWT does not carry is skipped.
-                    continue;
-                }
-                Value::Bool(true) | Value::Number(_) | Value::String(_) => {
-                    /* disclose without children */
-                }
-                Value::Array(claims_to_disclose) => {
-                    if let Some(sd_jwt_claims) = sd_jwt_claims
-                        .get(&key_to_disclose)
-                        .and_then(Value::as_array)
-                    {
-                        hash_to_disclosure.append(
-                            &mut self.select_disclosures_from_disclosed_list(
-                                sd_jwt_claims,
-                                &claims_to_disclose,
-                            )?,
-                        )
-                    } else if let Some(sd_jwt_claims) = sd_map
-                        .get(key_to_disclose.as_str())
-                        .and_then(|(sd, _)| sd.as_array())
-                    {
-                        hash_to_disclosure.append(
-                            &mut self.select_disclosures_from_disclosed_list(
-                                sd_jwt_claims,
-                                &claims_to_disclose,
-                            )?,
-                        )
-                    }
-                }
-                Value::Object(claims_to_disclose) if (!claims_to_disclose.is_empty()) => {
-                    let sd_jwt_claims = if let Some(next) = sd_jwt_claims
-                        .get(&key_to_disclose)
-                        .and_then(Value::as_object)
-                    {
-                        next
-                    } else {
-                        sd_map
-                            .get(key_to_disclose.as_str())
-                            .ok_or_else(|| {
-                                Error::InvalidState("Requested claim doesn't exist".to_string())
-                            })?
-                            .0
-                            .as_object()
-                            .ok_or(Error::ConversionError("json object".to_string()))?
-                    };
-                    hash_to_disclosure
-                        .append(&mut self.select_disclosures(sd_jwt_claims, claims_to_disclose)?);
-                }
-                Value::Object(_) => { /* disclose without children */ }
-                Value::Bool(false) | Value::Null => {
-                    // skip unrevealed
-                    continue;
-                }
-            }
-            if sd_jwt_claims.contains_key(&key_to_disclose) {
-                continue;
-            } else if let Some((_, digest)) = sd_map.get(key_to_disclose.as_str()) {
-                hash_to_disclosure.push(self.disclosure_for_digest(digest)?.to_owned());
-            } else {
-                return Err(Error::InvalidState(
-                    "Requested claim doesn't exist".to_string(),
-                ));
-            }
-        }
-
-        Ok(hash_to_disclosure)
-    }
-
-    /// Whether an array element is a digest with no Disclosure (RFC 9901 §4.2.5).
-    fn is_decoy(&self, element: &Value) -> bool {
-        match element {
-            Value::Object(object) if object.len() == 1 => match object.get(SD_LIST_PREFIX) {
-                Some(Value::String(digest)) => {
-                    !self.sd_jwt_engine.hash_to_disclosure.contains_key(digest)
-                }
-                _ => false,
-            },
-            _ => false,
-        }
+    fn select_disclosures(&self, claims_to_disclose: &Map<String, Value>) -> Result<Vec<String>> {
+        crate::selection::select_digests(
+            &self.sd_jwt_payload,
+            &self.sd_jwt_engine.hash_to_decoded_disclosure,
+            claims_to_disclose,
+        )?
+        .into_iter()
+        .map(|digest| self.disclosure_for_digest(digest).cloned())
+        .collect()
     }
 
     /// The Disclosure a digest refers to; the digest is known to have one.
@@ -476,85 +370,6 @@ impl SDJWTHolder {
             .ok_or_else(|| Error::InvalidState("Disclosure not found for digest".to_string()))
     }
 
-    fn select_disclosures_from_disclosed_list(
-        &self,
-        sd_jwt_claims: &[Value],
-        claims_to_disclose: &[Value],
-    ) -> Result<Vec<String>> {
-        let mut hash_to_disclosure: Vec<String> = Vec::new();
-        // Positions refer to the array as verified, so decoys are not counted.
-        let sd_jwt_claims = sd_jwt_claims
-            .iter()
-            .filter(|element| !self.is_decoy(element));
-        for (claim_to_disclose, sd_jwt_claims) in claims_to_disclose.iter().zip(sd_jwt_claims) {
-            match (claim_to_disclose, sd_jwt_claims) {
-                (request, Value::Object(sd_jwt_claims)) if is_disclose_request(request) => {
-                    if let Some(Value::String(digest)) = sd_jwt_claims.get(SD_LIST_PREFIX) {
-                        // RFC 9901 §7.1 step 3c.i: a digest with no Disclosure
-                        // (a decoy) is ignored.
-                        if let Some(disclosure) = self.sd_jwt_engine.hash_to_disclosure.get(digest)
-                        {
-                            hash_to_disclosure.push(disclosure.to_owned());
-                        }
-                    }
-                }
-                (claim_to_disclose, Value::Object(sd_jwt_claims)) => {
-                    if let Some(Value::String(digest)) = sd_jwt_claims.get(SD_LIST_PREFIX) {
-                        let Some(disclosure) =
-                            self.sd_jwt_engine.hash_to_decoded_disclosure.get(digest)
-                        else {
-                            // A decoy digest: nothing to disclose.
-                            continue;
-                        };
-                        let disclosure = disclosure
-                            .as_array()
-                            .ok_or(Error::ConversionError("json array".to_string()))?;
-                        match (claim_to_disclose, disclosure.get(1)) {
-                            (
-                                Value::Array(claim_to_disclose),
-                                Some(Value::Array(sd_jwt_claims)),
-                            ) => {
-                                hash_to_disclosure
-                                    .push(self.disclosure_for_digest(digest)?.to_owned());
-                                hash_to_disclosure.append(
-                                    &mut self.select_disclosures_from_disclosed_list(
-                                        sd_jwt_claims,
-                                        claim_to_disclose,
-                                    )?,
-                                );
-                            }
-                            (
-                                Value::Object(claim_to_disclose),
-                                Some(Value::Object(sd_jwt_claims)),
-                            ) => {
-                                hash_to_disclosure
-                                    .push(self.disclosure_for_digest(digest)?.to_owned());
-                                hash_to_disclosure.append(&mut self.select_disclosures(
-                                    sd_jwt_claims,
-                                    claim_to_disclose.to_owned(),
-                                )?);
-                            }
-                            _ => {}
-                        }
-                    } else if let Some(claim_to_disclose) = claim_to_disclose.as_object() {
-                        hash_to_disclosure.append(
-                            &mut self
-                                .select_disclosures(sd_jwt_claims, claim_to_disclose.to_owned())?,
-                        );
-                    }
-                }
-                (Value::Array(claim_to_disclose), Value::Array(sd_jwt_claims)) => {
-                    hash_to_disclosure.append(&mut self.select_disclosures_from_disclosed_list(
-                        sd_jwt_claims,
-                        claim_to_disclose,
-                    )?);
-                }
-                _ => {}
-            }
-        }
-
-        Ok(hash_to_disclosure)
-    }
     async fn create_key_binding_jwt(&mut self, nonce: String, aud: String) -> Result<String> {
         let sd_hash = self.key_binding_digest_hash();
         self.sign_key_binding_jwt(nonce, aud, sd_hash).await
@@ -860,7 +675,7 @@ impl SDJWTHolder {
         }
         let issuer_disclosures = match claims_to_disclose {
             None => self.sd_jwt_engine.input_disclosures.clone(),
-            Some(claims) => self.select_disclosures(&self.sd_jwt_payload, claims)?,
+            Some(claims) => self.select_disclosures(&claims)?,
         };
         Ok(DelegationChain {
             issuer_jwt: self.serialized_sd_jwt.clone(),
@@ -1012,6 +827,7 @@ impl SDJWTHolder {
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod tests {
     use crate::issuer::ClaimsForSelectiveDisclosureStrategy;
+    use crate::selection::all_of;
     use crate::{SDJWTHolder, SDJWTIssuer};
     use crate::{SDJWTSerializationFormat, COMBINED_SERIALIZATION_FORMAT_SEPARATOR};
     use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header};
@@ -1971,7 +1787,7 @@ mod tests {
         .await
         .unwrap()
         .create_presentation(
-            user_claims.as_object().unwrap().clone(),
+            all_of(&user_claims),
             Some("nonce".to_string()),
             Some("aud".to_string()),
         )
@@ -2005,7 +1821,7 @@ mod tests {
         let err = SDJWTHolder::new_unverified(sd_jwt, SDJWTSerializationFormat::Compact)
             .unwrap()
             .create_presentation(
-                user_claims.as_object().unwrap().clone(),
+                all_of(&user_claims),
                 Some("nonce".to_string()),
                 Some("aud".to_string()),
             )
@@ -2049,7 +1865,7 @@ mod tests {
         )
         .await
         .unwrap()
-        .create_presentation(user_claims.as_object().unwrap().clone(), None, None)
+        .create_presentation(all_of(&user_claims), None, None)
         .await
         .unwrap();
         assert_eq!(sd_jwt, presentation);
@@ -2089,7 +1905,7 @@ mod tests {
         )
         .await
         .unwrap()
-        .create_presentation(user_claims.as_object().unwrap().clone(), None, None)
+        .create_presentation(all_of(&user_claims), None, None)
         .await
         .unwrap();
 
@@ -2106,7 +1922,7 @@ mod tests {
 
     #[pollster::test]
     async fn create_presentation_for_arrayed_disclosures() {
-        let mut user_claims = json!(
+        let user_claims = json!(
             {
               "sub": "6c5c0a49-b589-431d-bae7-219122a9ec2c",
               "name": "Bois",
@@ -2148,14 +1964,15 @@ mod tests {
             .await
             .unwrap();
         // Choose what to reveal
-        user_claims["addresses"] = Value::Array(vec![Value::Bool(true), Value::Bool(false)]);
-        user_claims["nationalities"] = Value::Array(vec![Value::Bool(true), Value::Bool(true)]);
+        let mut claims_to_disclose = all_of(&user_claims);
+        claims_to_disclose["addresses"] = json!([true, false]);
+        claims_to_disclose["nationalities"] = json!([true, true]);
 
         let issued = sd_jwt.clone();
         println!("{}", issued);
         let presentation = SDJWTHolder::new_unverified(sd_jwt, SDJWTSerializationFormat::Compact)
             .unwrap()
-            .create_presentation(user_claims.as_object().unwrap().clone(), None, None)
+            .create_presentation(claims_to_disclose, None, None)
             .await
             .unwrap();
         println!("{}", presentation);

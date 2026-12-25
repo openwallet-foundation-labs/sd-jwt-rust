@@ -841,6 +841,7 @@ fn bound_keys(
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod tests {
     use crate::issuer::ClaimsForSelectiveDisclosureStrategy;
+    use crate::selection::all_of;
     use crate::utils::{base64url_decode, base64url_encode};
     use crate::{
         SDJWTDigestAlgorithm, SDJWTFlattenedJson, SDJWTGeneralJson, SDJWTSerializationFormat,
@@ -1194,11 +1195,7 @@ mod tests {
         )
         .await
         .unwrap()
-        .create_presentation(
-            header_param_claims().as_object().unwrap().clone(),
-            nonce.clone(),
-            aud.clone(),
-        )
+        .create_presentation(all_of(&header_param_claims()), nonce.clone(), aud.clone())
         .await
         .unwrap();
 
@@ -1313,7 +1310,7 @@ mod tests {
         )
         .await
         .unwrap()
-        .create_presentation(user_claims.as_object().unwrap().clone(), None, None)
+        .create_presentation(all_of(&user_claims), None, None)
         .await
         .unwrap();
         assert_eq!(sd_jwt, presentation);
@@ -1358,7 +1355,7 @@ mod tests {
         let presentation =
             SDJWTHolder::new_unverified(sd_jwt.clone(), SDJWTSerializationFormat::Compact)
                 .unwrap()
-                .create_presentation(user_claims.as_object().unwrap().clone(), None, None)
+                .create_presentation(all_of(&user_claims), None, None)
                 .await
                 .unwrap();
         assert_eq!(sd_jwt, presentation);
@@ -1421,13 +1418,13 @@ mod tests {
             .await
             .unwrap();
 
-        let mut claims_to_disclose = user_claims.clone();
+        let mut claims_to_disclose = all_of(&user_claims);
         claims_to_disclose["addresses"] = Value::Array(vec![Value::Bool(true), Value::Bool(true)]);
         claims_to_disclose["nationalities"] =
             Value::Array(vec![Value::Bool(true), Value::Bool(true)]);
         let presentation = SDJWTHolder::new_unverified(sd_jwt, SDJWTSerializationFormat::Compact)
             .unwrap()
-            .create_presentation(claims_to_disclose.as_object().unwrap().clone(), None, None)
+            .create_presentation(claims_to_disclose, None, None)
             .await
             .unwrap();
 
@@ -1627,7 +1624,7 @@ mod tests {
         )
         .await
         .unwrap()
-        .create_presentation(user_claims.as_object().unwrap().clone(), None, None)
+        .create_presentation(all_of(&user_claims), None, None)
         .await
         .unwrap();
         assert_eq!(sd_jwt, presentation);
@@ -1684,11 +1681,7 @@ mod tests {
         .await
         .unwrap();
         let presentation = holder
-            .create_presentation(
-                user_claims.as_object().unwrap().clone(),
-                nonce.clone(),
-                aud.clone(),
-            )
+            .create_presentation(all_of(&user_claims), nonce.clone(), aud.clone())
             .await
             .unwrap();
         let verified_claims = SDJWTVerifier::new(
@@ -1759,11 +1752,7 @@ mod tests {
         )
         .await
         .unwrap()
-        .create_presentation(
-            user_claims.as_object().unwrap().clone(),
-            nonce.clone(),
-            aud.clone(),
-        )
+        .create_presentation(all_of(&user_claims), nonce.clone(), aud.clone())
         .await
         .unwrap();
 
@@ -1901,11 +1890,7 @@ mod tests {
         )
         .await
         .unwrap()
-        .create_presentation(
-            user_claims.as_object().unwrap().clone(),
-            nonce.clone(),
-            aud.clone(),
-        )
+        .create_presentation(all_of(&user_claims), nonce.clone(), aud.clone())
         .await
         .unwrap();
 
@@ -1989,11 +1974,7 @@ mod tests {
         )
         .await
         .unwrap()
-        .create_presentation(
-            user_claims.as_object().unwrap().clone(),
-            nonce.clone(),
-            aud.clone(),
-        )
+        .create_presentation(all_of(&user_claims), nonce.clone(), aud.clone())
         .await
         .unwrap();
 
@@ -2205,7 +2186,7 @@ mod tests {
         .await
         .unwrap()
         .create_presentation(
-            user_claims.as_object().unwrap().clone(),
+            all_of(&user_claims),
             Some("nonceA".to_string()),
             Some("https://verifierA.example.com".to_string()),
         )
@@ -2520,7 +2501,7 @@ mod tests {
         .await
         .unwrap()
         .create_presentation(
-            user_claims.as_object().unwrap().clone(),
+            all_of(&user_claims),
             Some("testNonce".to_string()),
             Some("testAud".to_string()),
         )
@@ -2574,7 +2555,7 @@ mod tests {
             .unwrap();
         let presentation = SDJWTHolder::new_unverified(sd_jwt, SDJWTSerializationFormat::Compact)
             .unwrap()
-            .create_presentation(user_claims.as_object().unwrap().clone(), None, None)
+            .create_presentation(all_of(&user_claims), None, None)
             .await
             .unwrap();
 
@@ -2628,7 +2609,7 @@ mod tests {
 
         let presentation = SDJWTHolder::new_unverified(sd_jwt, SDJWTSerializationFormat::Compact)
             .unwrap()
-            .create_presentation(user_claims.as_object().unwrap().clone(), None, None)
+            .create_presentation(all_of(&user_claims), None, None)
             .await
             .unwrap();
         let result = SDJWTVerifier::new(

@@ -45,6 +45,7 @@ pub mod error;
 pub mod holder;
 pub mod issuer;
 mod processing;
+mod selection;
 #[cfg(feature = "sync")]
 pub mod sync;
 pub mod utils;

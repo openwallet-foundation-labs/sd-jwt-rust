@@ -74,7 +74,7 @@ async fn present(sd_jwt: String, claims: &Value) -> String {
     .await
     .unwrap()
     .create_presentation(
-        claims.as_object().unwrap().clone(),
+        utils::all_of(claims),
         Some(NONCE.to_owned()),
         Some(AUD.to_owned()),
     )

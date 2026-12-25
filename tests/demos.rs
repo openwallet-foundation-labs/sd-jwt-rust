@@ -4,6 +4,7 @@
 
 #![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 
+use crate::utils::all_of;
 use crate::utils::fixtures::{
     ADDRESS_CLAIMS, ADDRESS_ONLY_STRUCTURED_JSONPATH, ADDRESS_ONLY_STRUCTURED_ONE_OPEN_JSONPATH,
     ARRAYED_CLAIMS, ARRAYED_CLAIMS_JSONPATH, COMPLEX_EIDAS_CLAIMS, COMPLEX_EIDAS_JSONPATH,
@@ -83,7 +84,7 @@ fn address_flat<'a>() -> (
     (
         value.clone(),
         ClaimsForSelectiveDisclosureStrategy::TopLevel,
-        value.as_object().unwrap().clone(),
+        all_of(&value),
         number_of_revealed_sds,
     )
 }
@@ -96,7 +97,7 @@ fn address_full_recursive<'a>() -> (
     usize,
 ) {
     let value = _address_claims();
-    let claims_to_disclose = value.as_object().unwrap().clone();
+    let claims_to_disclose = all_of(&value);
 
     // revealed sds are:
     //    sub
@@ -122,14 +123,13 @@ fn address_only_structured<'a>() -> (
     usize,
 ) {
     let value = _address_claims();
-    let mut claims_to_disclose = value.clone();
+    let mut claims_to_disclose = all_of(&value);
     claims_to_disclose["address"] = json!({
-        "street_address": "Schulstr. 12",
-        "region": "Sachsen-Anhalt",
-        "country": "DE"
+        "street_address": true,
+        "region": true,
+        "country": true
     });
 
-    let claims_to_disclose = claims_to_disclose.as_object().unwrap().clone();
     let number_of_revealed_sds = 3;
 
     (
@@ -148,13 +148,12 @@ fn address_only_structured_one_open<'a>() -> (
     usize,
 ) {
     let value = _address_claims();
-    let mut claims_to_disclose = value.clone();
+    let mut claims_to_disclose = all_of(&value);
     claims_to_disclose["address"] = json!({
-        "region": "Sachsen-Anhalt",
-        "country": "DE"
+        "region": true,
+        "country": true
     });
 
-    let claims_to_disclose = claims_to_disclose.as_object().unwrap().clone();
     let number_of_revealed_sds = 1;
 
     (
@@ -175,11 +174,10 @@ fn arrayed_claims<'a>() -> (
     usize,
 ) {
     let value: serde_json::Value = serde_json::from_str(ARRAYED_CLAIMS).unwrap();
-    let mut claims_to_disclose = value.clone();
+    let mut claims_to_disclose = all_of(&value);
     claims_to_disclose["addresses"] = json!([true, true]);
     claims_to_disclose["nationalities"] = json!([false, true]);
 
-    let claims_to_disclose = claims_to_disclose.as_object().unwrap().clone();
     let number_of_revealed_sds = 1;
 
     (
@@ -198,10 +196,8 @@ fn nested_array<'a>() -> (
     usize,
 ) {
     let value: serde_json::Value = serde_json::from_str(NESTED_ARRAY_CLAIMS).unwrap();
-    let mut claims_to_disclose = value.clone();
+    let mut claims_to_disclose = all_of(&value);
     claims_to_disclose["nationalities"] = json!([[false, true]]);
-
-    let claims_to_disclose = claims_to_disclose.as_object().unwrap().clone();
 
     // since the claim are nested the holder must reveal
     // all parents of the desired claim.
@@ -224,18 +220,18 @@ fn complex_eidas<'a>() -> (
     usize,
 ) {
     let value: serde_json::Value = serde_json::from_str(COMPLEX_EIDAS_CLAIMS).unwrap();
-    let mut claims_to_disclose = value.clone();
+    let mut claims_to_disclose = all_of(&value);
     claims_to_disclose["verified_claims"] = json!({
         "verification": {
-          "trust_framework": "eidas",
-          "assurance_level": "high",
+          "trust_framework": true,
+          "assurance_level": true,
           "evidence": [
             {
               "document": {
-                "type": "idcard",
+                "type": true,
                 "issuer": {
-                  "name": "c_d612",
-                  "country": "IT"
+                  "name": true,
+                  "country": true
                 }
               }
             }
@@ -243,16 +239,13 @@ fn complex_eidas<'a>() -> (
         },
         "claims": {
           "place_of_birth": {
-            "country": "IT",
-            "locality": "Firenze"
+            "country": true,
+            "locality": true
           },
-          "nationalities": [
-            "IT"
-          ]
+          "nationalities": [true]
         }
     });
 
-    let claims_to_disclose = claims_to_disclose.as_object().unwrap().clone();
     let number_of_revealed_sds = 5;
 
     (
@@ -271,22 +264,21 @@ fn w3c_vc<'a>() -> (
     usize,
 ) {
     let value: serde_json::Value = serde_json::from_str(W3C_VC_CLAIMS).unwrap();
-    let mut claims_to_disclose = value.clone();
+    let mut claims_to_disclose = all_of(&value);
     claims_to_disclose["credentialSubject"] = json!({
-        "email": "johndoe@example.com",
+        "email": true,
         "address": {
-          "street_address": "123 Main St",
-          "locality": "Anytown",
-          "region": "Anystate",
-          "country": "US"
+          "street_address": true,
+          "locality": true,
+          "region": true,
+          "country": true
         },
-        "birthdate": "1940-01-01",
+        "birthdate": true,
         "is_over_18": true,
         "is_over_21": true,
         "is_over_65": true
     });
 
-    let claims_to_disclose = claims_to_disclose.as_object().unwrap().clone();
     let number_of_revealed_sds = 6;
 
     (
