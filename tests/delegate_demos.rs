@@ -2876,7 +2876,7 @@ async fn transaction_alternatives_require_the_requested_disclosures() {
     let request = DelegateTransactionRequest {
         credential_id: "car".into(),
         transactions: vec![
-            make(DelegateDisclosure::from_encoded(outer.clone(), vec![nested]).unwrap()),
+            make(DelegateDisclosure::from_encoded(outer, vec![nested]).unwrap()),
             make(DelegateDisclosure::new(terminal_payload("B")).unwrap()),
         ],
         transaction_hashing: TransactionHashing::Disabled,
@@ -2919,16 +2919,6 @@ async fn transaction_alternatives_require_the_requested_disclosures() {
     )
     .await;
     assert_transaction_mismatch(answers_another_request);
-    partial.transactions[0] = make(DelegateDisclosure::from_encoded(outer, vec![]).unwrap());
-    assert!(alice
-        .delegate_from_transaction_data(
-            &partial,
-            LINK_AUD.into(),
-            LINK_NONCE.into(),
-            Default::default()
-        )
-        .await
-        .is_err());
     let mut wrong = request.clone();
     wrong.credential_id = "other".into();
     assert!(alice
@@ -3233,10 +3223,7 @@ async fn request_shows_the_payloads_that_are_signed(
     let mut request = DelegateTransactionRequest {
         credential_id: "car".into(),
         transactions: vec![
-            make(
-                DelegateDisclosure::from_encoded(outer.clone(), vec![address.clone(), city, item])
-                    .unwrap(),
-            ),
+            make(DelegateDisclosure::from_encoded(outer, vec![address, city, item]).unwrap()),
             make(DelegateDisclosure::new(terminal_payload("B")).unwrap()),
         ],
         transaction_hashing: TransactionHashing::OpenId4Vp,
@@ -3270,7 +3257,8 @@ async fn request_shows_the_payloads_that_are_signed(
     .await
     .unwrap();
     assert_eq!(verified.delegation.unwrap().delegate_payloads[0], shown);
-    request.transactions[0] = make(DelegateDisclosure::from_encoded(outer, vec![address]).unwrap());
+    // Each transaction can be signed, but not both in one link: only one has a `cnf`.
+    request.transactions[0] = make(DelegateDisclosure::new(bound_payload("A")).unwrap());
     assert!(request.delegate_payloads().is_err());
 }
 

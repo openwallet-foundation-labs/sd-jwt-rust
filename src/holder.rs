@@ -14,14 +14,16 @@ use std::collections::HashSet;
 use std::ops::Add;
 
 use crate::crypto_provider::{self, SDJWTSignatureVerifier, SDJWTSigner};
-use crate::utils::now_seconds;
+use crate::utils::{check_numeric_dates, now_seconds};
 use crate::SDJWTCommon;
 #[cfg(feature = "delegate")]
 use crate::{
     delegate::{self, ChainBindingMode, ChainLink, ClaimsToForward, DelegationChain},
     DELEGATE_PAYLOAD_KEY, DIGEST_ALG_KEY, ISSUER_JWT_HASH_KEY, MAX_DELEGATION_DEPTH,
 };
-use crate::{COMBINED_SERIALIZATION_FORMAT_SEPARATOR, KB_DIGEST_KEY, KB_JWT_TYP_HEADER};
+use crate::{
+    CNF_KEY, COMBINED_SERIALIZATION_FORMAT_SEPARATOR, JWK_KEY, KB_DIGEST_KEY, KB_JWT_TYP_HEADER,
+};
 
 /// The Key Binding JWT claims the library sets itself (RFC 9901 §4.3).
 const RESERVED_KB_CLAIMS: [&str; 4] = ["iat", "aud", "nonce", KB_DIGEST_KEY];
@@ -34,6 +36,8 @@ pub struct SDJWTHolder {
     key_binding_jwt_payload: HashMap<String, Value>,
     serialized_key_binding_jwt: String,
     sd_jwt_payload: Map<String, Value>,
+    /// The Issuer's `cnf` with all its Disclosures applied.
+    cnf: Option<Value>,
     serialized_sd_jwt: String,
     #[cfg(feature = "delegate")]
     selected_alternative: usize,
@@ -158,6 +162,7 @@ impl SDJWTHolder {
             key_binding_jwt_payload: HashMap::new(),
             serialized_key_binding_jwt: "".to_string(),
             sd_jwt_payload: Map::new(),
+            cnf: None,
             serialized_sd_jwt: "".to_string(),
             #[cfg(feature = "delegate")]
             selected_alternative: 0,
@@ -204,6 +209,7 @@ impl SDJWTHolder {
             Error::InvalidState("processed payload is not a JSON object".to_string())
         })?;
         SDJWTCommon::check_validity_period(processed, SDJWTComponent::IssuerJwt)?;
+        self.cnf = processed.get(CNF_KEY).cloned();
 
         Ok(())
     }
@@ -229,7 +235,8 @@ impl SDJWTHolder {
     ///
     /// # Errors
     /// * `InvalidState` - If a requested claim does not exist
-    /// * `InvalidInput` - If `claims_to_disclose` has another value, does not fit the SD-JWT, or withholds a claim that is always disclosed
+    /// * `InvalidInput` - If `claims_to_disclose` has another value, does not fit the SD-JWT, or withholds a claim that is always disclosed;
+    ///   or if a Key Binding JWT is asked for, but the presentation has no Holder key in `cnf`
     pub async fn create_presentation(
         &mut self,
         claims_to_disclose: Map<String, Value>,
@@ -252,7 +259,7 @@ impl SDJWTHolder {
     /// * `String` - Presentation, as from [`SDJWTHolder::create_presentation`]
     ///
     /// # Errors
-    /// * `InvalidInput` - If `kb_claims` has `iat`, `aud`, `nonce` or `sd_hash`, which the library sets
+    /// * `InvalidInput` - If `kb_claims` has `iat`, `aud`, `nonce` or `sd_hash`, which the library sets, or an `exp` or `nbf` that is not a number
     pub async fn create_presentation_with_kb_claims(
         &mut self,
         claims_to_disclose: Map<String, Value>,
@@ -268,6 +275,7 @@ impl SDJWTHolder {
                 "`{name}` cannot be an extra claim of the Key Binding JWT: the library sets it"
             )));
         }
+        check_numeric_dates(&kb_claims)?;
         self.present(claims_to_disclose, Some(nonce), Some(aud), kb_claims)
             .await
     }
@@ -300,6 +308,7 @@ impl SDJWTHolder {
         self.hs_disclosures = self.select_disclosures(&claims_to_disclose)?;
 
         if let (Some(nonce), Some(aud)) = (nonce, aud) {
+            self.check_holder_key_is_presented()?;
             self.serialized_key_binding_jwt = self.create_key_binding_jwt(nonce, aud).await?;
         }
 
@@ -368,6 +377,41 @@ impl SDJWTHolder {
             .hash_to_disclosure
             .get(digest)
             .ok_or_else(|| Error::InvalidState("Disclosure not found for digest".to_string()))
+    }
+
+    /// Fails if a Verifier would not find the key of a Key Binding JWT in the presentation.
+    fn check_holder_key_is_presented(&self) -> Result<()> {
+        let engine = &self.sd_jwt_engine;
+        let presented = self
+            .hs_disclosures
+            .iter()
+            .filter_map(|disclosure| {
+                let digest = engine.digest_algorithm.base64_hash(disclosure.as_bytes());
+                let decoded = engine.hash_to_decoded_disclosure.get(&digest)?.clone();
+                Some((digest, decoded))
+            })
+            .collect();
+        let claims = crate::processing::process_payload(&self.sd_jwt_payload, &presented)?;
+        let names_a_key = match self.cnf.as_ref().and_then(Value::as_object) {
+            None => false,
+            Some(cnf) => match cnf.get(JWK_KEY) {
+                Some(jwk) => jwk.get("kty").is_some_and(Value::is_string),
+                // Another confirmation method (RFC 7800 §3).
+                None => !cnf.is_empty(),
+            },
+        };
+        if names_a_key && self.shows_all_of_cnf(&claims) {
+            return Ok(());
+        }
+        Err(Error::InvalidInput(
+            "Key Binding needs the Holder's key in `cnf`, which the SD-JWT does not have or `claims_to_disclose` leaves out"
+                .to_string(),
+        ))
+    }
+
+    /// Whether no part of the Issuer's `cnf` is withheld from `claims`.
+    fn shows_all_of_cnf(&self, claims: &Value) -> bool {
+        claims.get(CNF_KEY) == self.cnf.as_ref()
     }
 
     async fn create_key_binding_jwt(&mut self, nonce: String, aud: String) -> Result<String> {
@@ -450,7 +494,7 @@ impl SDJWTHolder {
     ///
     /// # Errors
     /// * `InvalidDelegatePayload` - If the alternatives are empty, more than [`crate::MAX_DELEGATE_ALTERNATIVES`], not objects, contain `_sd`
-    ///   or `...`, or disagree on having `cnf`
+    ///   or `...`, have an `exp`, `nbf` or `iat` that is not a number, or disagree on having `cnf`
     /// * `InvalidInput` - If there is no Key Binding signer, `aud` or `nonce` is empty, the
     ///   serialization is not compact, the preceding component binds no key, the selected
     ///   alternative is missing, or the Disclosure arguments do not fit this delegation
@@ -557,9 +601,9 @@ impl SDJWTHolder {
                     &chain.issuer_disclosures,
                     self.sd_jwt_engine.digest_algorithm,
                 )?;
-                if !delegate::binds_a_jwk(&forwarded) {
+                if !delegate::binds_a_jwk(&forwarded) || !self.shows_all_of_cnf(&forwarded) {
                     return Err(Error::InvalidInput(
-                        "The SD-JWT binds no key (`cnf.jwk`), so it cannot be delegated"
+                        "The SD-JWT binds no key (`cnf.jwk`) or `claims_to_disclose` leaves it out, so it cannot be delegated"
                             .to_string(),
                     ));
                 }
@@ -803,14 +847,17 @@ impl SDJWTHolder {
         let last = chain.links.last_mut().ok_or_else(no_link)?;
         delegate::narrow_to_digest(last, selected.as_deref())?;
         let key_binding = match (nonce, aud) {
-            (Some(nonce), Some(aud)) if delegate::link_binds_a_key(n, last)? => {
+            (Some(nonce), Some(aud))
+                if delegate::link_binds_a_key(n, last)?
+                    && delegate::narrowed_alternative_binds_a_jwk(last)? =>
+            {
                 let algorithm = delegate::component_digest_algorithm(&last.payload)?;
                 let sd_hash = delegate::compute_sd_hash(&last.jwt, &last.disclosures, algorithm);
                 Some((nonce, aud, sd_hash))
             }
             (Some(_), Some(_)) => {
                 return Err(Error::InvalidInput(
-                    "The last link binds no key (`cnf`), so no final KB-JWT can follow it"
+                    "The last link binds no key (`cnf.jwk`), so no final KB-JWT can follow it"
                         .to_string(),
                 ))
             }
@@ -1765,7 +1812,8 @@ mod tests {
             "iss": "https://example.com/issuer",
             "iat": 1683000000,
             "exp": 1883000000,
-            "address": { "country": "DE" }
+            "address": { "country": "DE" },
+            "cnf": { "kid": "holder-key-1" }
         });
         let sd_jwt = SDJWTIssuer::new(issuer_signer())
             .issue_sd_jwt(
@@ -1805,7 +1853,8 @@ mod tests {
             "iss": "https://example.com/issuer",
             "iat": 1683000000,
             "exp": 1883000000,
-            "address": { "country": "DE" }
+            "address": { "country": "DE" },
+            "cnf": { "kid": "holder-key-1" }
         });
         let sd_jwt = SDJWTIssuer::new(issuer_signer())
             .issue_sd_jwt(

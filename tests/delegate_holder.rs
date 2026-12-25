@@ -1362,11 +1362,9 @@ async fn critical_claim_names_below_the_top_level_stay_disclosable() {
 }
 
 #[cfg(feature = "delegate-transaction-data")]
-#[pollster::test]
-async fn transaction_with_a_selectively_disclosable_exp_is_refused() {
-    use sd_jwt_rs::{
-        DelegateFormat, DelegateTransactionData, DelegateTransactionRequest, TransactionHashing,
-    };
+#[test]
+fn transaction_with_a_selectively_disclosable_exp_is_refused() {
+    use sd_jwt_rs::{DelegateFormat, DelegateTransactionData};
     let exp = encode(json!(["salt", "exp", 4102444800u64]));
     let mut payload = bound_payload("a");
     payload["_sd"] = json!([sha256(&exp)]);
@@ -1376,21 +1374,7 @@ async fn transaction_with_a_selectively_disclosable_exp_is_refused() {
         prepared(payload, &[&exp]),
     )
     .unwrap();
-    let request = DelegateTransactionRequest {
-        credential_id: "car".to_owned(),
-        transactions: vec![transaction.encode().unwrap()],
-        transaction_hashing: TransactionHashing::Disabled,
-    };
-    let mut holder = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY)).await;
-    let result = holder
-        .delegate_from_transaction_data(
-            &request,
-            LINK_AUD.to_owned(),
-            LINK_NONCE.to_owned(),
-            DelegationOptions::default(),
-        )
-        .await;
-    assert_names_claim(result, "exp");
+    assert_names_claim(transaction.encode().map(|_| ()), "exp");
 }
 
 /// The error for a request whose one transaction delegates `disclosure` under `algorithms`.
@@ -1408,13 +1392,17 @@ fn refused_request(
             .unwrap()
             .with_hash_algorithms(algorithms.iter().map(|a| a.to_string()).collect())
             .unwrap();
-    DelegateTransactionRequest {
-        credential_id: credential_id.to_owned(),
-        transactions: vec![transaction.encode().unwrap()],
-        transaction_hashing: TransactionHashing::Disabled,
-    }
-    .delegate_payloads()
-    .unwrap_err()
+    transaction
+        .encode()
+        .and_then(|transaction| {
+            DelegateTransactionRequest {
+                credential_id: credential_id.to_owned(),
+                transactions: vec![transaction],
+                transaction_hashing: TransactionHashing::Disabled,
+            }
+            .delegate_payloads()
+        })
+        .unwrap_err()
 }
 
 #[cfg(feature = "delegate-transaction-data")]
@@ -1441,9 +1429,12 @@ fn refused_request_gives_the_reason_for_every_algorithm() {
 #[cfg(feature = "delegate-transaction-data")]
 #[test]
 fn refused_request_gives_a_common_reason_once() {
-    // A payload that is not bound to a key does not fit dSD-JWT+KB, whatever the algorithm.
-    let unbound = || prepared(json!({"name": "a"}), &[]);
-    let cases = [("car", unbound()), ("other", unbound())];
+    // Whatever the algorithm, a payload not bound to a key does not fit dSD-JWT+KB, nor does
+    // another credential ID.
+    let cases = [
+        ("car", prepared(json!({"name": "a"}), &[])),
+        ("other", prepared(bound_payload("a"), &[])),
+    ];
     for (credential_id, disclosure) in cases {
         let one = refused_request(disclosure.clone(), &["sha-256"], credential_id);
         let two = refused_request(disclosure, &["sha-256", "sha-512"], credential_id);

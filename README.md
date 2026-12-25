@@ -241,6 +241,10 @@ disclosable, which §9.7 permits, is not supported. If the claims carry a `cnf`
 with a `jwk` and `holder_key` is passed too, the two must be the same key;
 only the key parameters are compared, not members such as `kid` or `alg`.
 
+`exp`, `nbf` and `iat` must be numbers (RFC 7519 §4.1). The Issuer does not sign
+anything else, nor does the Holder in extra claims of a Key Binding JWT or in a
+Delegate Payload.
+
 ### Choosing the claims to disclose
 
 `SDJWTHolder::create_presentation` takes the claims to disclose by name:
@@ -271,6 +275,10 @@ about.
 
 If all that is asked for inside an object or array is `"optional"`, nothing
 needs to be there. If none of it is, the object or array is not disclosed either.
+
+A Key Binding JWT needs the Holder's key in the presentation. If the Issuer made
+`cnf` or a part of it selectively disclosable, disclose all of it; otherwise the
+Holder signs nothing and returns an `Error::InvalidInput`.
 
 ### Extra claims in the Key Binding JWT
 
@@ -505,8 +513,11 @@ The Holder chooses which Issuer Disclosures to forward in `options`; by default
 none are. The Delegate Holder must also check that the last entry of
 `delegation.cnfs` is its own key.
 
-- Every nested digest in a requested payload must have its Disclosure in the
-  request. The response may contain extra decoy digests in `delegate_payload`.
+- `encode` and `EncodedDelegateTransaction::parse` refuse a transaction that
+  this library's Holder would not sign, so that a user is not asked about it.
+  Every nested digest in the payload must have its Disclosure in the
+  transaction, so decoy digests are refused there. The response may contain
+  extra decoy digests in `delegate_payload`.
 - `DsdJwtKb` requires a `cnf` with a public JWK; `DsdJwt` allows a link with or
   without one. All alternatives of a link use the same digest algorithm, and
   either all have `cnf` or none has.

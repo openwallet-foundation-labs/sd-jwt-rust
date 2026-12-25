@@ -119,6 +119,14 @@ pub(crate) fn numeric_date(
     }
 }
 
+/// Fails if a date in `payload` is not a number, as RFC 7519 §4.1 requires.
+pub(crate) fn check_numeric_dates(payload: &serde_json::Map<String, Value>) -> Result<()> {
+    for claim in ["exp", "nbf", "iat"] {
+        numeric_date(payload, claim)?;
+    }
+    Ok(())
+}
+
 /// `Send`, except on wasm32-unknown-unknown, where every type qualifies.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub trait MaybeSend: Send {}

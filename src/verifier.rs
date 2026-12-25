@@ -3135,22 +3135,25 @@ mod tests {
         .await
         .unwrap();
         let (aud, nonce) = (Some("aud".to_string()), Some("nonce".to_string()));
-        for (disclose, accepted) in [(true, true), (false, false)] {
-            let claims = json!({ "cnf": disclose }).as_object().unwrap().clone();
-            let presentation = holder
-                .create_presentation(claims, nonce.clone(), aud.clone())
-                .await
-                .unwrap();
-            let result = SDJWTVerifier::new(
+        let claims = json!({ "cnf": true }).as_object().unwrap().clone();
+        let presentation = holder
+            .create_presentation(claims, nonce.clone(), aud.clone())
+            .await
+            .unwrap();
+        let without_cnf = presentation.replace(&format!("{disclosure}~"), "");
+        assert_ne!(without_cnf, presentation);
+        let verify = |presentation| {
+            SDJWTVerifier::new(
                 verifier_signature_verifier(),
                 presentation,
                 aud.clone(),
                 nonce.clone(),
                 SDJWTSerializationFormat::Compact,
             )
-            .await;
-            assert_eq!(result.is_ok(), accepted, "{:?}", result.err());
-        }
+        };
+        verify(presentation).await.unwrap();
+        let error = verify(without_cnf).await.err().unwrap();
+        assert!(matches!(error, Error::KeyNotFound(_)), "{error:?}");
     }
 
     #[pollster::test]
