@@ -57,6 +57,20 @@ pub(crate) fn base64_standard_decode(b64data: &str) -> Result<Vec<u8>> {
         .map_err(|e| Error::DeserializationError(e.to_string()))
 }
 
+/// Whether two `typ` values name the same media type (RFC 7515 §4.1.9). Parameters must be equal.
+pub(crate) fn is_same_media_type(a: &str, b: &str) -> bool {
+    fn split(typ: &str) -> (String, &str) {
+        let (name, parameters) = typ.split_at(typ.find(';').unwrap_or(typ.len()));
+        let prefix = if typ.contains('/') {
+            ""
+        } else {
+            "application/"
+        };
+        (format!("{prefix}{name}").to_ascii_lowercase(), parameters)
+    }
+    split(a) == split(b)
+}
+
 /// Seconds since the Unix epoch.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn now_seconds() -> Result<u64> {

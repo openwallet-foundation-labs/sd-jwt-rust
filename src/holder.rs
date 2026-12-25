@@ -110,7 +110,7 @@ impl SDJWTHolder {
                 ))?;
         let sd_jwt_payload = holder
             .sd_jwt_engine
-            .process_issuer_jwt(signature_verifier, signature_policy)
+            .process_issuer_jwt(signature_verifier, signature_policy, None)
             .await?;
         holder.finish_build(sd_jwt_payload)?;
         Ok(holder)

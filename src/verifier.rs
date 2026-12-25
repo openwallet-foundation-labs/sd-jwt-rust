@@ -72,6 +72,9 @@ pub struct SDJWTVerifierOptions {
     /// Root claims the processed Issuer payload must contain (RFC 9901 §9.7);
     /// Delegate Payloads are not covered.
     pub required_claims: Vec<String>,
+    /// The accepted `typ` values of the Issuer-signed JWT (RFC 9901 §9.11);
+    /// `None`, the default, accepts any and a missing one.
+    pub expected_typ: Option<Vec<String>>,
     /// Whether a Delegate SD-JWT is verified as a chain; when `false` (the default) it is rejected.
     #[cfg(feature = "delegate")]
     pub accept_delegation: bool,
@@ -95,6 +98,14 @@ impl SDJWTVerifierOptions {
             .iter()
             .map(|&claim| claim.to_owned())
             .collect();
+        self
+    }
+
+    /// Reject an SD-JWT whose Issuer-signed JWT has none of these `typ` values
+    /// in its protected header, such as `dc+sd-jwt`. Case and a leading
+    /// `application/` do not matter (RFC 7515 §4.1.9). An empty list accepts none.
+    pub fn with_expected_typ(mut self, typs: &[&str]) -> Self {
+        self.expected_typ = Some(typs.iter().map(|&typ| typ.to_owned()).collect());
         self
     }
 
@@ -409,7 +420,11 @@ impl SDJWTVerifier {
     async fn verify_issuer_component(&mut self, options: &SDJWTVerifierOptions) -> Result<()> {
         self.sd_jwt_payload = self
             .sd_jwt_engine
-            .process_issuer_jwt(self.signature_verifier.as_ref(), options.signature_policy)
+            .process_issuer_jwt(
+                self.signature_verifier.as_ref(),
+                options.signature_policy,
+                options.expected_typ.as_deref(),
+            )
             .await?;
         self.sd_jwt_engine
             .set_digest_algorithm(&self.sd_jwt_payload)?;

@@ -4,8 +4,8 @@
 
 use crate::error::{Error, SDJWTComponent};
 use crate::utils::{
-    base64_standard_decode, base64_standard_encode, base64url_decode, json_object,
-    jwt_payload_decode, now_seconds, numeric_date,
+    base64_standard_decode, base64_standard_encode, base64url_decode, is_same_media_type,
+    json_object, jwt_payload_decode, now_seconds, numeric_date,
 };
 
 pub use async_trait::async_trait;
@@ -454,14 +454,36 @@ impl SDJWTCommon {
         })
     }
 
+    /// Rejects an Issuer signature whose protected header has none of the `expected` `typ` values.
+    fn check_issuer_typ(jwt: &str, expected: Option<&[String]>) -> Result<()> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        let header = Self::parse_protected_header(jwt, SDJWTComponent::IssuerJwt)?;
+        let found = header.typ();
+        if found.is_some_and(|typ| expected.iter().any(|e| is_same_media_type(e, typ))) {
+            return Ok(());
+        }
+        Err(Error::IssuerTypMismatch {
+            found: found.map(str::to_owned),
+        })
+    }
+
     /// Verifies the Issuer signatures under `signature_policy` and returns the claims.
     async fn process_issuer_jwt(
         &self,
         signature_verifier: &dyn SDJWTSignatureVerifier,
         signature_policy: SDJWTSignaturePolicy,
+        expected_typ: Option<&[String]>,
     ) -> Result<Map<String, Value>> {
         let signatures = self.issuer_signature_requests()?;
-        Self::verify_issuer_signatures(&signatures, signature_verifier, signature_policy).await?;
+        Self::verify_issuer_signatures(
+            &signatures,
+            signature_verifier,
+            signature_policy,
+            expected_typ,
+        )
+        .await?;
         self.issuer_claims()
     }
 
@@ -500,7 +522,8 @@ impl SDJWTCommon {
             .ok_or(Error::InvalidState("Cannot reference jwt".to_string()))
     }
 
-    /// Verify the Issuer signatures under `signature_policy`.
+    /// Verify the Issuer signatures under `signature_policy`; one without an
+    /// expected `typ` counts as failed.
     /// [SDJWTSignaturePolicy::All] - the first failure is returned unchanged;
     /// [SDJWTSignaturePolicy::Any] the first success accepts — later
     /// signatures are not offered to `signature_verifier` — and if none
@@ -510,10 +533,15 @@ impl SDJWTCommon {
         signatures: &[(String, SDJWTKeyRequest)],
         signature_verifier: &dyn SDJWTSignatureVerifier,
         signature_policy: SDJWTSignaturePolicy,
+        expected_typ: Option<&[String]>,
     ) -> Result<()> {
         let mut failures = Vec::new();
         for (index, (jwt, request)) in signatures.iter().enumerate() {
-            match Self::verify_compact_jws(jwt, request, signature_verifier).await {
+            let result = match Self::check_issuer_typ(jwt, expected_typ) {
+                Ok(()) => Self::verify_compact_jws(jwt, request, signature_verifier).await,
+                Err(err) => Err(err),
+            };
+            match result {
                 Ok(_) if signature_policy == SDJWTSignaturePolicy::Any => return Ok(()),
                 Ok(_) => {}
                 Err(err) if signature_policy == SDJWTSignaturePolicy::All => return Err(err),
