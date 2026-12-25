@@ -288,7 +288,7 @@ impl SDJWTHolder {
         delegate_payloads: Vec<Value>,
         aud: String,
         nonce: String,
-        claims_to_disclose: Option<Map<String, Value>>,
+        claims_to_disclose: crate::ClaimsToForward,
         drop_disclosures: Option<HashSet<String>>,
         binding_mode: ChainBindingMode,
     ) -> Result<String> {

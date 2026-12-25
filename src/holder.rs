@@ -18,7 +18,7 @@ use crate::utils::now_seconds;
 use crate::SDJWTCommon;
 #[cfg(feature = "delegate")]
 use crate::{
-    delegate::{self, ChainBindingMode, ChainLink, DelegationChain},
+    delegate::{self, ChainBindingMode, ChainLink, ClaimsToForward, DelegationChain},
     DELEGATE_PAYLOAD_KEY, DIGEST_ALG_KEY, ISSUER_JWT_HASH_KEY, MAX_DELEGATION_DEPTH,
 };
 use crate::{COMBINED_SERIALIZATION_FORMAT_SEPARATOR, KB_DIGEST_KEY, KB_JWT_TYP_HEADER};
@@ -442,8 +442,7 @@ impl SDJWTHolder {
     ///   array-element Disclosure; a presentation discloses one of them.
     /// * `aud` - The party delegated to, put in the link's `aud`.
     /// * `nonce` - The link's `nonce`.
-    /// * `claims_to_disclose` - First delegation only: which Issuer Disclosures to forward,
-    ///   as in [`SDJWTHolder::create_presentation`]; `None` forwards every Issuer Disclosure the Holder has.
+    /// * `claims_to_disclose` - First delegation only: which Issuer Disclosures to forward.
     /// * `drop_disclosures` - Re-delegation only: Disclosures to remove from the chain. The
     ///   last link's are always removable, an earlier component's only if the link after it
     ///   binds with `issuer_jwt_hash`.
@@ -461,7 +460,7 @@ impl SDJWTHolder {
         delegate_payloads: Vec<Value>,
         aud: String,
         nonce: String,
-        claims_to_disclose: Option<Map<String, Value>>,
+        claims_to_disclose: ClaimsToForward,
         drop_disclosures: Option<HashSet<String>>,
         binding_mode: ChainBindingMode,
     ) -> Result<String> {
@@ -665,7 +664,7 @@ impl SDJWTHolder {
     /// The chain a first delegation starts from: the Issuer JWT and the forwarded Disclosures.
     fn first_hop_chain(
         &self,
-        claims_to_disclose: Option<Map<String, Value>>,
+        claims_to_disclose: ClaimsToForward,
         drop_disclosures: Option<HashSet<String>>,
     ) -> Result<DelegationChain> {
         if drop_disclosures.is_some() {
@@ -674,8 +673,9 @@ impl SDJWTHolder {
             ));
         }
         let issuer_disclosures = match claims_to_disclose {
-            None => self.sd_jwt_engine.input_disclosures.clone(),
-            Some(claims) => self.select_disclosures(&claims)?,
+            ClaimsToForward::None => Vec::new(),
+            ClaimsToForward::Selected(claims) => self.select_disclosures(&claims)?,
+            ClaimsToForward::All => self.sd_jwt_engine.input_disclosures.clone(),
         };
         Ok(DelegationChain {
             issuer_jwt: self.serialized_sd_jwt.clone(),
@@ -689,10 +689,10 @@ impl SDJWTHolder {
     fn redelegated_chain(
         &self,
         chain: DelegationChain,
-        claims_to_disclose: Option<Map<String, Value>>,
+        claims_to_disclose: ClaimsToForward,
         drop_disclosures: Option<HashSet<String>>,
     ) -> Result<DelegationChain> {
-        if claims_to_disclose.is_some() {
+        if claims_to_disclose != ClaimsToForward::None {
             return Err(Error::InvalidInput(
                 "`claims_to_disclose` applies to the first delegation; use `drop_disclosures`"
                     .to_string(),

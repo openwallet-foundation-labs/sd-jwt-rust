@@ -19,8 +19,8 @@ use rstest::rstest;
 use sd_jwt_rs::error::{Error, Result};
 use sd_jwt_rs::issuer::ClaimsForSelectiveDisclosureStrategy;
 use sd_jwt_rs::{
-    async_trait, ChainBindingMode, DelegateDisclosure, DelegationOptions, SDJWTDigestAlgorithm,
-    SDJWTHolder, SDJWTIssuer, SDJWTKeyWithAlg, SDJWTSerializationFormat,
+    async_trait, ChainBindingMode, ClaimsToForward, DelegateDisclosure, DelegationOptions,
+    SDJWTDigestAlgorithm, SDJWTHolder, SDJWTIssuer, SDJWTKeyWithAlg, SDJWTSerializationFormat,
     SDJWTSignatureVerifierBuiltin, SDJWTSigner, SDJWTSignerBuiltin, SDJWTSignerHeader,
     SDJWTVerifier, SDJWTVerifierOptions, DEFAULT_SIGNING_ALG, MAX_DELEGATION_DEPTH,
 };
@@ -133,7 +133,7 @@ async fn holder(sd_jwt: String, kb_pem: Option<&str>) -> SDJWTHolder {
 async fn delegate(
     holder: &mut SDJWTHolder,
     payloads: Vec<Value>,
-    claims_to_disclose: Option<Map<String, Value>>,
+    claims_to_disclose: ClaimsToForward,
     drop_disclosures: Option<HashSet<String>>,
     binding_mode: ChainBindingMode,
 ) -> Result<String> {
@@ -152,9 +152,15 @@ async fn delegate(
 /// The Issuer's SD-JWT delegated once by its Holder to the key of `ISSUER_KEY_2`.
 async fn first_hop(payloads: Vec<Value>, binding_mode: ChainBindingMode) -> String {
     let mut holder = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY)).await;
-    delegate(&mut holder, payloads, None, None, binding_mode)
-        .await
-        .unwrap()
+    delegate(
+        &mut holder,
+        payloads,
+        ClaimsToForward::All,
+        None,
+        binding_mode,
+    )
+    .await
+    .unwrap()
 }
 
 /// A compact chain split at its empty components: the Issuer segment, then each link's segment.
@@ -229,7 +235,7 @@ async fn first_delegation_appends_one_link(#[case] alternative: Value, #[case] t
     let chain = delegate(
         &mut holder,
         vec![alternative.clone()],
-        None,
+        ClaimsToForward::All,
         None,
         ChainBindingMode::SdHash,
     )
@@ -244,7 +250,7 @@ async fn first_delegation_appends_one_link(#[case] alternative: Value, #[case] t
     assert_eq!(
         forwarded,
         &issuer_parts[1..],
-        "None forwards every Disclosure"
+        "every Disclosure is forwarded"
     );
 
     let link = &segments[1][0];
@@ -319,7 +325,7 @@ async fn binding_uses_the_issuers_digest_algorithm(#[case] binding_mode: ChainBi
     let chain = delegate(
         &mut holder,
         vec![bound_payload("a"), bound_payload("b")],
-        None,
+        ClaimsToForward::All,
         None,
         binding_mode,
     )
@@ -349,7 +355,7 @@ async fn binding_uses_the_issuers_digest_algorithm(#[case] binding_mode: ChainBi
     let chain = delegate(
         &mut delegate_holder,
         vec![terminal_payload("c")],
-        None,
+        ClaimsToForward::None,
         Some(dropped),
         ChainBindingMode::SdHash,
     )
@@ -375,7 +381,7 @@ async fn claims_to_disclose_limits_forwarded_disclosures() {
     let chain = delegate(
         &mut holder,
         vec![bound_payload("a")],
-        Some(as_map(json!({"given_name": true}))),
+        ClaimsToForward::Selected(as_map(json!({"given_name": true}))),
         None,
         ChainBindingMode::SdHash,
     )
@@ -392,6 +398,55 @@ async fn claims_to_disclose_limits_forwarded_disclosures() {
 }
 
 #[pollster::test]
+async fn nothing_is_forwarded_unless_asked_for() {
+    let mut holder = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY)).await;
+    let alternative = DelegateDisclosure::new(bound_payload("a")).unwrap();
+    let with_options = holder
+        .delegate_with_disclosures(
+            vec![alternative],
+            LINK_AUD.to_owned(),
+            LINK_NONCE.to_owned(),
+            DelegationOptions::default(),
+        )
+        .await
+        .unwrap();
+    let plain = delegate(
+        &mut holder,
+        vec![bound_payload("a")],
+        ClaimsToForward::None,
+        None,
+        ChainBindingMode::SdHash,
+    )
+    .await
+    .unwrap();
+    for chain in [with_options, plain] {
+        assert_eq!(
+            segments_of(&chain, 0).len(),
+            1,
+            "only the Issuer-signed JWT"
+        );
+        let verified = verify_link(chain).await;
+        assert_eq!(verified["iss"], "https://issuer.example.com");
+        assert!(verified.get("given_name").is_none());
+    }
+}
+
+/// The Issuer's claims a Delegate Holder sees in the chain it received.
+async fn verify_link(chain: String) -> Value {
+    SDJWTVerifier::verify_delegation(
+        Box::new(issuer_verifier()),
+        chain,
+        Some(LINK_AUD.to_owned()),
+        Some(LINK_NONCE.to_owned()),
+        COMPACT,
+        SDJWTVerifierOptions::default(),
+    )
+    .await
+    .unwrap()
+    .verified_claims
+}
+
+#[pollster::test]
 async fn first_hop_rejects_drop_disclosures() {
     let issued = issue(SDJWTDigestAlgorithm::Sha256).await;
     let some_disclosure = issued.split('~').nth(1).unwrap().to_owned();
@@ -399,7 +454,7 @@ async fn first_hop_rejects_drop_disclosures() {
     let result = delegate(
         &mut holder,
         vec![bound_payload("a")],
-        None,
+        ClaimsToForward::None,
         Some(HashSet::from([some_disclosure])),
         ChainBindingMode::SdHash,
     )
@@ -425,7 +480,7 @@ async fn redelegation_drops_only_what_the_binding_allows(
     let narrowed = delegate(
         &mut delegate_holder,
         vec![terminal_payload("c")],
-        None,
+        ClaimsToForward::None,
         Some(HashSet::from([other_alternative.clone()])),
         ChainBindingMode::SdHash,
     )
@@ -437,7 +492,7 @@ async fn redelegation_drops_only_what_the_binding_allows(
     let result = delegate(
         &mut delegate_holder,
         vec![terminal_payload("c")],
-        None,
+        ClaimsToForward::None,
         Some(HashSet::from([issuer_disclosure.clone()])),
         ChainBindingMode::SdHash,
     )
@@ -454,7 +509,7 @@ async fn redelegation_drops_only_what_the_binding_allows(
     let unknown = delegate(
         &mut delegate_holder,
         vec![terminal_payload("c")],
-        None,
+        ClaimsToForward::None,
         Some(HashSet::from(["not-in-the-chain".to_owned()])),
         ChainBindingMode::SdHash,
     )
@@ -464,15 +519,20 @@ async fn redelegation_drops_only_what_the_binding_allows(
         "{unknown:?}"
     );
 
-    let claims = delegate(
-        &mut delegate_holder,
-        vec![terminal_payload("c")],
-        Some(as_map(json!({"given_name": true}))),
-        None,
-        ChainBindingMode::SdHash,
-    )
-    .await;
-    assert!(matches!(claims, Err(Error::InvalidInput(_))), "{claims:?}");
+    for claims in [
+        ClaimsToForward::Selected(as_map(json!({"given_name": true}))),
+        ClaimsToForward::All,
+    ] {
+        let result = delegate(
+            &mut delegate_holder,
+            vec![terminal_payload("c")],
+            claims,
+            None,
+            ChainBindingMode::SdHash,
+        )
+        .await;
+        assert!(matches!(result, Err(Error::InvalidInput(_))), "{result:?}");
+    }
 }
 
 #[rstest]
@@ -485,7 +545,14 @@ async fn redelegation_drops_only_what_the_binding_allows(
 #[pollster::test]
 async fn delegate_rejects_bad_payloads(#[case] payloads: Vec<Value>) {
     let mut holder = holder(issue(SDJWTDigestAlgorithm::Sha256).await, Some(HOLDER_KEY)).await;
-    let result = delegate(&mut holder, payloads, None, None, ChainBindingMode::SdHash).await;
+    let result = delegate(
+        &mut holder,
+        payloads,
+        ClaimsToForward::None,
+        None,
+        ChainBindingMode::SdHash,
+    )
+    .await;
     assert!(
         matches!(result, Err(Error::InvalidDelegatePayload(_))),
         "{result:?}"
@@ -503,7 +570,7 @@ async fn delegate_rejects_empty_aud_or_nonce(#[case] aud: &str, #[case] nonce: &
             vec![bound_payload("a")],
             aud.to_owned(),
             nonce.to_owned(),
-            None,
+            ClaimsToForward::None,
             None,
             ChainBindingMode::SdHash,
         )
@@ -517,7 +584,7 @@ async fn delegate_needs_a_key_binding_signer() {
     let result = delegate(
         &mut holder,
         vec![bound_payload("a")],
-        None,
+        ClaimsToForward::None,
         None,
         ChainBindingMode::SdHash,
     )
@@ -541,7 +608,7 @@ async fn delegate_stops_at_the_depth_limit() {
         chain = delegate(
             &mut current,
             vec![json!({"hop": hop, "cnf": {"jwk": next_jwk}})],
-            None,
+            ClaimsToForward::None,
             None,
             ChainBindingMode::SdHash,
         )
@@ -554,7 +621,7 @@ async fn delegate_stops_at_the_depth_limit() {
     let result = delegate(
         &mut last,
         vec![json!({"cnf": {"jwk": next_jwk}})],
-        None,
+        ClaimsToForward::None,
         None,
         ChainBindingMode::SdHash,
     )
@@ -608,7 +675,7 @@ async fn final_kb_jwt_uses_the_last_links_digest_algorithm() {
     let chain = delegate(
         &mut holder,
         vec![bound_payload("a")],
-        None,
+        ClaimsToForward::None,
         None,
         ChainBindingMode::SdHash,
     )
@@ -687,7 +754,7 @@ async fn delegate_propagates_signer_error() {
     let err = delegate(
         &mut holder,
         vec![bound_payload("a")],
-        None,
+        ClaimsToForward::None,
         None,
         ChainBindingMode::SdHash,
     )
@@ -733,7 +800,7 @@ async fn redelegation_narrows_the_predecessor_to_the_selected_alternative() {
     let redelegated = delegate(
         &mut delegate_holder,
         vec![terminal_payload("c")],
-        None,
+        ClaimsToForward::None,
         None,
         ChainBindingMode::SdHash,
     )
@@ -752,7 +819,7 @@ async fn redelegation_narrows_the_predecessor_to_the_selected_alternative() {
     let out_of_range = delegate(
         &mut delegate_holder,
         vec![terminal_payload("c")],
-        None,
+        ClaimsToForward::None,
         None,
         ChainBindingMode::SdHash,
     )
@@ -775,7 +842,7 @@ async fn redelegation_defaults_to_the_first_alternative() {
     let redelegated = delegate(
         &mut delegate_holder,
         vec![terminal_payload("c")],
-        None,
+        ClaimsToForward::None,
         None,
         ChainBindingMode::SdHash,
     )
@@ -797,7 +864,7 @@ async fn redelegation_cannot_drop_the_selected_alternative() {
     let result = delegate(
         &mut delegate_holder,
         vec![terminal_payload("c")],
-        None,
+        ClaimsToForward::None,
         Some(HashSet::from([link[2].clone()])),
         ChainBindingMode::SdHash,
     )
@@ -811,7 +878,7 @@ async fn delegate_from_an_unbound_sd_jwt_is_refused() {
     let result = delegate(
         &mut holder,
         vec![bound_payload("a")],
-        None,
+        ClaimsToForward::None,
         None,
         ChainBindingMode::SdHash,
     )
@@ -829,7 +896,7 @@ async fn delegate_from_a_terminal_link_is_refused() {
     let result = delegate(
         &mut delegate_holder,
         vec![terminal_payload("b")],
-        None,
+        ClaimsToForward::None,
         None,
         ChainBindingMode::SdHash,
     )
@@ -873,7 +940,7 @@ async fn earlier_link_with_several_alternatives_is_refused() {
     let redelegated = delegate(
         &mut delegate_holder,
         vec![terminal_payload("c")],
-        None,
+        ClaimsToForward::None,
         None,
         ChainBindingMode::SdHash,
     )
@@ -924,7 +991,7 @@ fn sync_holder_delegates() {
             vec![bound_payload("a"), bound_payload("b")],
             LINK_AUD.to_owned(),
             LINK_NONCE.to_owned(),
-            None,
+            ClaimsToForward::None,
             None,
             ChainBindingMode::SdHash,
         )
@@ -1037,7 +1104,7 @@ async fn redelegates_a_link_with_its_own_digest_algorithm() {
     let hop2 = delegate(
         &mut delegate_holder,
         vec![terminal_payload("c")],
-        None,
+        ClaimsToForward::None,
         None,
         ChainBindingMode::SdHash,
     )
@@ -1177,7 +1244,7 @@ async fn invalid_delegate_jwk_is_rejected_before_signing() {
         let err = delegate(
             &mut holder,
             vec![json!({"cnf":{"jwk":jwk}})],
-            None,
+            ClaimsToForward::None,
             None,
             ChainBindingMode::SdHash,
         )
@@ -1210,6 +1277,7 @@ async fn delegate_prepared(
             LINK_AUD.to_owned(),
             LINK_NONCE.to_owned(),
             DelegationOptions {
+                claims_to_disclose: ClaimsToForward::All,
                 binding_mode,
                 ..Default::default()
             },
@@ -1252,7 +1320,7 @@ async fn delegate_refuses_a_selectively_disclosable_critical_claim(
     delegate(
         &mut holder,
         vec![payload],
-        None,
+        ClaimsToForward::None,
         None,
         ChainBindingMode::SdHash,
     )
@@ -1513,12 +1581,15 @@ async fn droppable_chain() -> String {
         .await
         .unwrap();
     let mut chain = issued;
-    for (name, key) in [("a", HOLDER_KEY), ("b", ISSUER_KEY_2)] {
+    for (name, key, forward) in [
+        ("a", HOLDER_KEY, ClaimsToForward::All),
+        ("b", ISSUER_KEY_2, ClaimsToForward::None),
+    ] {
         let mut holder = holder(chain, Some(key)).await;
         chain = delegate(
             &mut holder,
             vec![bound_payload(name)],
-            None,
+            forward,
             None,
             ChainBindingMode::IssuerJwtHash,
         )
@@ -1546,7 +1617,7 @@ async fn earlier_components_stay_valid_when_disclosures_are_left_out() {
         let delegated = delegate(
             &mut holder(chain.clone(), Some(ISSUER_KEY_2)).await,
             vec![terminal_payload("c")],
-            None,
+            ClaimsToForward::None,
             Some(HashSet::from([left_out.clone()])),
             ChainBindingMode::SdHash,
         )

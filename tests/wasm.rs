@@ -242,7 +242,7 @@ async fn delegation_round_trips() {
     use crate::utils::fixtures::{ISSUER_KEY_2, ISSUER_PUBLIC_KEY_2};
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use base64::Engine;
-    use sd_jwt_rs::ChainBindingMode;
+    use sd_jwt_rs::{ChainBindingMode, ClaimsToForward};
 
     // The public JWK of a P-256 SPKI PEM: its last 64 bytes are `x` and `y`.
     let body: String = ISSUER_PUBLIC_KEY_2
@@ -273,7 +273,7 @@ async fn delegation_round_trips() {
             vec![json!({"scope": "read", "cnf": {"jwk": delegate_jwk}})],
             "https://delegate.example.org".to_owned(),
             "link-nonce-1".to_owned(),
-            None,
+            ClaimsToForward::All,
             None,
             ChainBindingMode::SdHash,
         )

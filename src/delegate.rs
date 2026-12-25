@@ -15,7 +15,7 @@ use crate::{
     KB_SD_JWT_KB_TYP_HEADER, KB_SD_JWT_TYP_HEADER, MAX_DELEGATE_ALTERNATIVES, MAX_DELEGATION_DEPTH,
     SD_LIST_PREFIX,
 };
-pub use disclosure::{DelegateDisclosure, DelegationOptions};
+pub use disclosure::{ClaimsToForward, DelegateDisclosure, DelegationOptions};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 

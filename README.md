@@ -361,10 +361,11 @@ it will change with the draft.
 async fn delegate_present_verify() -> Result<()> {
     // `signature_verifier()` returns a signature verifier that trusts the Issuer's key.
 
-    // Holder: delegate to the key in `cnf`. `None, None` forwards every Issuer Disclosure.
+    // Holder: delegate to the key in `cnf`, and forward the Issuer Disclosure of `given_name`.
     let mut holder = SDJWTHolder::new(signature_verifier(), Some(holder_signer), sd_jwt, SDJWTSerializationFormat::Compact).await?;
     let payload = json!({"scope": "read", "cnf": {"jwk": delegate_jwk}});
-    let chain = holder.delegate(vec![payload], link_aud.clone(), link_nonce.clone(), None, None, ChainBindingMode::SdHash).await?;
+    let claims = ClaimsToForward::Selected(json!({"given_name": true}).as_object().unwrap().clone());
+    let chain = holder.delegate(vec![payload], link_aud.clone(), link_nonce.clone(), claims, None, ChainBindingMode::SdHash).await?;
 
     // Delegate Holder: verify the received chain and that it binds its own key.
     let received = SDJWTVerifier::verify_delegation(signature_verifier(), chain.clone(), Some(link_aud), Some(link_nonce), SDJWTSerializationFormat::Compact, SDJWTVerifierOptions::default()).await?;
@@ -428,8 +429,11 @@ given; without them it must only be well-formed. Its claims are in
   then apply the restrictions it finds in `delegation.delegate_payloads`.
 - A link carries every claim a Key Binding JWT verifier checks, so a verifier
   must tell the two apart by `typ`. This library does.
-- `delegate(.., claims_to_disclose: None, ..)` forwards every Issuer
-  Disclosure the Holder has.
+- By default a first delegation forwards no Issuer Disclosure. Pass
+  `ClaimsToForward::Selected(claims)` to choose claims as in
+  `create_presentation`, or `ClaimsToForward::All` for every Disclosure the
+  Holder has. A later delegation forwards all that is in the chain, except
+  `drop_disclosures`.
 
 ### Prepared Delegate Disclosures
 
@@ -498,7 +502,7 @@ let verified = SDJWTVerifier::verify_delegation_from_transaction_data(
 ```
 
 The Holder chooses which Issuer Disclosures to forward in `options`; by default
-all of them are. The Delegate Holder must also check that the last entry of
+none are. The Delegate Holder must also check that the last entry of
 `delegation.cnfs` is its own key.
 
 - Every nested digest in a requested payload must have its Disclosure in the
