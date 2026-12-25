@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use super::ambiguity::is_ambiguous;
 use super::ChainBindingMode;
 use crate::disclosure::SDJWTDisclosure;
 use crate::error::{Error, Result};
@@ -33,6 +34,8 @@ impl DelegateDisclosure {
     }
 
     /// Preserve the exact encoding. Digest references are checked before signing.
+    ///
+    /// No object may repeat a member (RFC 7519 §4), as it would be ambiguous what is signed.
     pub fn from_encoded(encoded: String, disclosures: Vec<String>) -> Result<Self> {
         let prepared = Self {
             encoded,
@@ -41,6 +44,13 @@ impl DelegateDisclosure {
         prepared.payload()?;
         for raw in &prepared.disclosures {
             decode(raw)?;
+        }
+        for raw in std::iter::once(&prepared.encoded).chain(&prepared.disclosures) {
+            if is_ambiguous(&base64url_decode(raw)?) {
+                return Err(Error::InvalidDisclosure(
+                    "Delegate Disclosure is ambiguous: an object repeats a member".into(),
+                ));
+            }
         }
         Ok(prepared)
     }

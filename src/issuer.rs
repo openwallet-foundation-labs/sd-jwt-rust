@@ -181,9 +181,9 @@ impl SDJWTIssuer {
     /// Issues a SD-JWT.
     ///
     /// # Arguments
-    /// * `user_claims` - The claims to be included in the SD-JWT. `exp`, `nbf` and `iat` must be numbers.
+    /// * `user_claims` - The claims to be included in the SD-JWT. `exp`, `nbf` and `iat` must be numbers, and a key in `cnf.jwk` a public one.
     /// * `sd_strategy` - The strategy to be used to determine which claims to be selectively disclosed. See [ClaimsForSelectiveDisclosureStrategy] for more details.
-    /// * `holder_key` - The key used to sign the SD-JWT. If not provided, no key binding is added to the SD-JWT.
+    /// * `holder_key` - The Holder's public key, put in `cnf`. If not provided, no key binding is added to the SD-JWT.
     /// * `add_decoy_claims` - If true, decoy claims are added to the SD-JWT.
     /// * `serialization_format` - The serialization format to be used for the SD-JWT, see [SDJWTSerializationFormat].
     ///
@@ -208,6 +208,11 @@ impl SDJWTIssuer {
         SDJWTCommon::check_for_sd_claim(&user_claims)?;
         if let Some(claims) = user_claims.as_object() {
             check_numeric_dates(claims)?;
+            crypto_provider::check_confirmation(claims)?;
+        }
+        if let Some(holder_key) = &holder_key {
+            crypto_provider::check_public_jwk(&json!(holder_key))
+                .map_err(|e| Error::InvalidInput(format!("`holder_key` {e}")))?;
         }
 
         self.reset();
@@ -252,6 +257,7 @@ impl SDJWTIssuer {
         }
         if let Some(payload) = &parsed.unverified_input_sd_jwt_payload {
             check_numeric_dates(payload)?;
+            crypto_provider::check_confirmation(payload)?;
         }
         // Edit the raw JSON so members this library does not model are kept.
         let mut general_json: Value = serde_json::from_str(general_json_sd_jwt)

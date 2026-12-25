@@ -283,7 +283,7 @@ impl SDJWTHolder {
     /// * `String` - Presentation, as from [`SDJWTHolder::create_presentation`]
     ///
     /// # Errors
-    /// * `InvalidInput` - If `kb_claims` has `iat`, `aud`, `nonce` or `sd_hash`, which the library sets, or an `exp` or `nbf` that is not a number
+    /// * `InvalidInput` - If `kb_claims` has `iat`, `aud`, `nonce` or `sd_hash`, which the library sets, an `exp` or `nbf` that is not a number, or a private key in `cnf.jwk`
     pub async fn create_presentation_with_kb_claims(
         &mut self,
         claims_to_disclose: Map<String, Value>,
@@ -300,6 +300,7 @@ impl SDJWTHolder {
             )));
         }
         check_numeric_dates(&kb_claims)?;
+        crypto_provider::check_confirmation(&kb_claims)?;
         self.present(claims_to_disclose, Some(nonce), Some(aud), kb_claims)
             .await
     }

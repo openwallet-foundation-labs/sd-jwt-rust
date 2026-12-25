@@ -241,6 +241,13 @@ disclosable, which §9.7 permits, is not supported. If the claims carry a `cnf`
 with a `jwk` and `holder_key` is passed too, the two must be the same key;
 only the key parameters are compared, not members such as `kid` or `alg`.
 
+An SD-JWT is signed, not encrypted, so the key in `cnf.jwk` must be public. The
+Issuer does not sign or co-sign a private or symmetric one, nor a `cnf` that is
+empty. The same goes for `cnf.jwk` in a Delegate Payload and in extra claims of a
+Key Binding JWT, and for the `jwk` in the header of any signer. As `holder_key`,
+pass the public key as well: `Jwk` drops the private members of the key types it
+knows, and the Issuer refuses the others.
+
 `exp`, `nbf` and `iat` must be numbers (RFC 7519 §4.1). The Issuer does not sign
 anything else, nor does the Holder in extra claims of a Key Binding JWT or in a
 Delegate Payload.
@@ -280,11 +287,6 @@ A Key Binding JWT needs the Holder's key in the presentation. If the Issuer made
 `cnf` or a part of it selectively disclosable, disclose all of it; otherwise the
 Holder signs nothing and returns an `Error::InvalidInput`.
 
-### Extra claims in the Key Binding JWT
-
-`SDJWTHolder::create_presentation_with_kb_claims` adds claims to the Key
-Binding JWT, for example the hashes of OpenID4VP `transaction_data`:
-
 ### Holding what is already verified
 
 `SDJWTHolder::from_verified` takes the result of an `SDJWTVerifier` instead of
@@ -294,6 +296,11 @@ verifying the Issuer signature again, as often as needed:
 let verified = SDJWTVerifier::new(signature_verifier, sd_jwt, None, None, SDJWTSerializationFormat::Compact).await?;
 let mut holder = SDJWTHolder::from_verified(&verified, Some(holder_signer))?;
 ```
+
+### Extra claims in the Key Binding JWT
+
+`SDJWTHolder::create_presentation_with_kb_claims` adds claims to the Key
+Binding JWT, for example the hashes of OpenID4VP `transaction_data`:
 
 ```rust
 let kb_claims = json!({"transaction_data_hashes": [hash], "transaction_data_hashes_alg": "sha-256"});
@@ -461,7 +468,8 @@ Array Disclosure and its nested Disclosures. Pass one entry per alternative
 to `holder.delegate_with_disclosures(entries, aud, nonce, options)`. The
 Holder preserves the original encodings and checks each alternative's
 references before signing. To withhold an optional nested Disclosure, leave it
-out of the entry. Top-level `iss`, `aud`, `exp`, `nbf` and `cnf`
+out of the entry. No object in them may repeat a member (RFC 7519 §4), as it
+would be ambiguous what is signed. Top-level `iss`, `aud`, `exp`, `nbf` and `cnf`
 must be in plaintext in the payload: the Holder refuses to sign an alternative
 that makes one of them selectively disclosable (RFC 9901 §9.7). Other
 implementations may not, so Verifiers should require every claim their policy depends on.
