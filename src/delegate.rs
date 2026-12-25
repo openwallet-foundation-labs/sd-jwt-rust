@@ -4,6 +4,7 @@
 
 //! Delegate SD-JWT chains (draft-ietf-oauth-delegate-sd-jwt).
 
+mod ambiguity;
 mod disclosure;
 #[cfg(feature = "delegate-transaction-data")]
 pub(crate) mod transaction_data;
@@ -394,11 +395,8 @@ pub(crate) fn parse_delegate_jwk(cnf: &Value) -> Result<(jsonwebtoken::jwk::Jwk,
         .get(crate::JWK_KEY)
         .filter(|key| key.is_object())
         .ok_or_else(|| Error::InvalidDelegatePayload("Expected a `cnf.jwk` object".into()))?;
-    if jwk.get("d").is_some() || jwk.get("kty").and_then(Value::as_str) == Some("oct") {
-        return Err(Error::InvalidDelegatePayload(
-            "Expected a public `cnf.jwk`".into(),
-        ));
-    }
+    crate::crypto_provider::check_public_jwk(jwk)
+        .map_err(|e| Error::InvalidDelegatePayload(format!("`cnf.jwk` {e}")))?;
     let parsed = serde_json::from_value(jwk.clone())
         .map_err(|_| Error::InvalidDelegatePayload("Invalid `cnf.jwk`".into()))?;
     // Deserialization alone accepts incomplete keys as AlgorithmParameters::Other.

@@ -15,12 +15,12 @@ use std::ops::Add;
 
 use crate::crypto_provider::{self, SDJWTSignatureVerifier, SDJWTSigner};
 use crate::utils::{check_numeric_dates, now_seconds};
-use crate::SDJWTCommon;
 #[cfg(feature = "delegate")]
 use crate::{
     delegate::{self, ChainBindingMode, ChainLink, ClaimsToForward, DelegationChain},
     DELEGATE_PAYLOAD_KEY, DIGEST_ALG_KEY, ISSUER_JWT_HASH_KEY, MAX_DELEGATION_DEPTH,
 };
+use crate::{SDJWTCommon, SDJWTVerifier};
 use crate::{
     CNF_KEY, COMBINED_SERIALIZATION_FORMAT_SEPARATOR, JWK_KEY, KB_DIGEST_KEY, KB_JWT_TYP_HEADER,
 };
@@ -138,10 +138,28 @@ impl SDJWTHolder {
         sd_jwt_with_disclosures: String,
         serialization_format: SDJWTSerializationFormat,
     ) -> Result<Self> {
-        let mut holder = Self::parse(sd_jwt_with_disclosures, serialization_format, None, None)?;
-        let sd_jwt_payload = holder.sd_jwt_engine.process_issuer_jwt_unverified()?;
-        holder.finish_build(sd_jwt_payload)?;
-        Ok(holder)
+        Self::parse(sd_jwt_with_disclosures, serialization_format, None, None)?
+            .finish_build_unverified()
+    }
+
+    /// Builds a Holder of what `verified` has verified, without checking any signature again.
+    ///
+    /// A Delegate Holder should hold a received chain this way, as [`SDJWTHolder::new`] does not
+    /// verify its links. With `SDJWTSignaturePolicy::Any`, signatures that did not verify are kept.
+    ///
+    /// # Arguments
+    /// * `verified` - What [`SDJWTVerifier`] verified, for a received chain with `SDJWTVerifier::verify_delegation`.
+    /// * `key_binding_signer` - Signs the Key Binding JWT with the Holder's key; `None` if no presentation needs Key Binding.
+    ///
+    /// # Errors
+    /// * `InvalidInput` - If the SD-JWT was presented with a Key Binding JWT
+    /// * `Expired` - If the Issuer-signed JWT has expired since it was verified; the links of a chain are not checked again
+    pub fn from_verified(
+        verified: &SDJWTVerifier,
+        key_binding_signer: Option<Box<dyn SDJWTSigner>>,
+    ) -> Result<Self> {
+        Self::from_engine(verified.sd_jwt_engine.clone(), None, key_binding_signer)?
+            .finish_build_unverified()
     }
 
     /// Parses an SD-JWT received from an Issuer; no signature is checked.
@@ -151,11 +169,27 @@ impl SDJWTHolder {
         signature_verifier: Option<Box<dyn SDJWTSignatureVerifier>>,
         key_binding_signer: Option<Box<dyn SDJWTSigner>>,
     ) -> Result<Self> {
-        let mut holder = SDJWTHolder {
-            sd_jwt_engine: SDJWTCommon {
-                serialization_format,
-                ..Default::default()
-            },
+        let mut engine = SDJWTCommon {
+            serialization_format,
+            ..Default::default()
+        };
+        engine.parse_sd_jwt(sd_jwt_with_disclosures)?;
+        Self::from_engine(engine, signature_verifier, key_binding_signer)
+    }
+
+    /// A Holder of a parsed SD-JWT, to be completed with `finish_build`.
+    pub(crate) fn from_engine(
+        sd_jwt_engine: SDJWTCommon,
+        signature_verifier: Option<Box<dyn SDJWTSignatureVerifier>>,
+        key_binding_signer: Option<Box<dyn SDJWTSigner>>,
+    ) -> Result<Self> {
+        if sd_jwt_engine.unverified_input_key_binding_jwt.is_some() {
+            return Err(Error::InvalidInput(
+                "Holder received an SD-JWT+KB; a Key Binding JWT must not be present".to_string(),
+            ));
+        }
+        Ok(SDJWTHolder {
+            sd_jwt_engine,
             hs_disclosures: Vec::new(),
             signature_verifier,
             key_binding_signer,
@@ -168,23 +202,13 @@ impl SDJWTHolder {
             selected_alternative: 0,
             #[cfg(feature = "delegate")]
             withheld_disclosures: HashSet::new(),
-        };
+        })
+    }
 
-        holder
-            .sd_jwt_engine
-            .parse_sd_jwt(sd_jwt_with_disclosures.clone())?;
-
-        if holder
-            .sd_jwt_engine
-            .unverified_input_key_binding_jwt
-            .is_some()
-        {
-            return Err(Error::InvalidInput(
-                "Holder received an SD-JWT+KB; a Key Binding JWT must not be present".to_string(),
-            ));
-        }
-
-        Ok(holder)
+    pub(crate) fn finish_build_unverified(mut self) -> Result<Self> {
+        let sd_jwt_payload = self.sd_jwt_engine.process_issuer_jwt_unverified()?;
+        self.finish_build(sd_jwt_payload)?;
+        Ok(self)
     }
 
     /// Takes the processed Issuer-signed JWT payload and indexes the Disclosures.
@@ -259,7 +283,7 @@ impl SDJWTHolder {
     /// * `String` - Presentation, as from [`SDJWTHolder::create_presentation`]
     ///
     /// # Errors
-    /// * `InvalidInput` - If `kb_claims` has `iat`, `aud`, `nonce` or `sd_hash`, which the library sets, or an `exp` or `nbf` that is not a number
+    /// * `InvalidInput` - If `kb_claims` has `iat`, `aud`, `nonce` or `sd_hash`, which the library sets, an `exp` or `nbf` that is not a number, or a private key in `cnf.jwk`
     pub async fn create_presentation_with_kb_claims(
         &mut self,
         claims_to_disclose: Map<String, Value>,
@@ -276,6 +300,7 @@ impl SDJWTHolder {
             )));
         }
         check_numeric_dates(&kb_claims)?;
+        crypto_provider::check_confirmation(&kb_claims)?;
         self.present(claims_to_disclose, Some(nonce), Some(aud), kb_claims)
             .await
     }

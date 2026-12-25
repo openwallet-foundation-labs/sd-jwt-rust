@@ -4,10 +4,12 @@
 
 use crate::error::{Error, Result};
 use crate::utils::{base64url_decode, base64url_encode, MaybeSend, MaybeSync};
+use crate::{CNF_KEY, JWK_KEY};
 use async_trait::async_trait;
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey};
 use serde::Serialize;
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -568,6 +570,48 @@ pub(crate) fn unacceptable_alg(alg: &str) -> Option<String> {
     is_symmetric_alg(alg).then(|| format!("symmetric JWT `alg` {alg:?} is not acceptable"))
 }
 
+/// The members with private key material in an RSA key, and in any key type that is not known here.
+const PRIVATE_RSA_MEMBERS: [&str; 7] = ["d", "p", "q", "dp", "dq", "qi", "oth"];
+const PRIVATE_MEMBERS: [&str; 9] = ["d", "p", "q", "dp", "dq", "qi", "oth", "k", "priv"];
+
+/// Fails, with the reason, unless `jwk` is a public key: a JWT is signed, but not encrypted.
+pub(crate) fn check_public_jwk(jwk: &Value) -> std::result::Result<(), String> {
+    let private: &[&str] = match jwk.get("kty").and_then(Value::as_str) {
+        None => return Err("is not a JSON Web Key with a `kty`".to_string()),
+        Some("oct") => return Err("is a symmetric key, which must not be published".to_string()),
+        // RFC 7517 §4: a member that the key type does not define is ignored.
+        Some("EC" | "OKP") => &["d"],
+        Some("RSA") => &PRIVATE_RSA_MEMBERS,
+        Some(_) => &PRIVATE_MEMBERS,
+    };
+    let has = |member: &&&str| jwk.get(**member).is_some_and(|value| !value.is_null());
+    match private.iter().find(has) {
+        Some(member) => Err(format!("has the private member `{member}`")),
+        None => Ok(()),
+    }
+}
+
+/// Fails if `claims` have a `cnf` that is empty, or that has a private key in `jwk`.
+pub(crate) fn check_confirmation(claims: &Map<String, Value>) -> Result<()> {
+    let Some(cnf) = claims.get(CNF_KEY) else {
+        return Ok(());
+    };
+    let members = cnf
+        .as_object()
+        .filter(|members| !members.is_empty())
+        .ok_or_else(|| {
+            Error::InvalidInput("`cnf` must be an object that names a key".to_string())
+        })?;
+    if members.contains_key("kty") {
+        return Err(Error::InvalidInput(
+            "`cnf` has a key itself; it belongs in `cnf.jwk`".to_string(),
+        ));
+    }
+    members.get(JWK_KEY).map_or(Ok(()), |jwk| {
+        check_public_jwk(jwk).map_err(|e| Error::InvalidInput(format!("`cnf.jwk` {e}")))
+    })
+}
+
 /// The protected header of a JWS `signer` signs: its `alg` (rejected if
 /// unacceptable, see [crate::ProtectedHeader::new]) and key-identifying
 /// parameters, plus `typ`.
@@ -608,7 +652,7 @@ pub(crate) async fn sign_encoded_payload(
 mod tests {
     use super::*;
     use crate::error::SDJWTComponent;
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     const PRIVATE_ISSUER_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgUr2bNKuBPOrAaxsR\nnbSH6hIhmNTxSGXshDSUD1a1y7ihRANCAARvbx3gzBkyPDz7TQIbjF+ef1IsxUwz\nX1KWpmlVv+421F7+c1sLqGk4HUuoVeN8iOoAcE547pJhUEJyf5Asc6pP\n-----END PRIVATE KEY-----\n";
     const PUBLIC_ISSUER_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEb28d4MwZMjw8+00CG4xfnn9SLMVM\nM19SlqZpVb/uNtRe/nNbC6hpOB1LqFXjfIjqAHBOeO6SYVBCcn+QLHOqTw==\n-----END PUBLIC KEY-----\n";

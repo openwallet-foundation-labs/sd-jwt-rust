@@ -241,6 +241,13 @@ disclosable, which §9.7 permits, is not supported. If the claims carry a `cnf`
 with a `jwk` and `holder_key` is passed too, the two must be the same key;
 only the key parameters are compared, not members such as `kid` or `alg`.
 
+An SD-JWT is signed, not encrypted, so the key in `cnf.jwk` must be public. The
+Issuer does not sign or co-sign a private or symmetric one, nor a `cnf` that is
+empty. The same goes for `cnf.jwk` in a Delegate Payload and in extra claims of a
+Key Binding JWT, and for the `jwk` in the header of any signer. As `holder_key`,
+pass the public key as well: `Jwk` drops the private members of the key types it
+knows, and the Issuer refuses the others.
+
 `exp`, `nbf` and `iat` must be numbers (RFC 7519 §4.1). The Issuer does not sign
 anything else, nor does the Holder in extra claims of a Key Binding JWT or in a
 Delegate Payload.
@@ -279,6 +286,16 @@ needs to be there. If none of it is, the object or array is not disclosed either
 A Key Binding JWT needs the Holder's key in the presentation. If the Issuer made
 `cnf` or a part of it selectively disclosable, disclose all of it; otherwise the
 Holder signs nothing and returns an `Error::InvalidInput`.
+
+### Holding what is already verified
+
+`SDJWTHolder::from_verified` takes the result of an `SDJWTVerifier` instead of
+verifying the Issuer signature again, as often as needed:
+
+```rust
+let verified = SDJWTVerifier::new(signature_verifier, sd_jwt, None, None, SDJWTSerializationFormat::Compact).await?;
+let mut holder = SDJWTHolder::from_verified(&verified, Some(holder_signer))?;
+```
 
 ### Extra claims in the Key Binding JWT
 
@@ -376,11 +393,11 @@ async fn delegate_present_verify() -> Result<()> {
     let chain = holder.delegate(vec![payload], link_aud.clone(), link_nonce.clone(), claims, None, ChainBindingMode::SdHash).await?;
 
     // Delegate Holder: verify the received chain and that it binds its own key.
-    let received = SDJWTVerifier::verify_delegation(signature_verifier(), chain.clone(), Some(link_aud), Some(link_nonce), SDJWTSerializationFormat::Compact, SDJWTVerifierOptions::default()).await?;
-    assert_eq!(received.delegation.unwrap().cnfs.last(), Some(&vec![delegate_jwk]));
+    let received = SDJWTVerifier::verify_delegation(signature_verifier(), chain, Some(link_aud), Some(link_nonce), SDJWTSerializationFormat::Compact, SDJWTVerifierOptions::default()).await?;
+    assert_eq!(received.delegation.as_ref().unwrap().cnfs.last(), Some(&vec![delegate_jwk]));
 
-    // Delegate Holder: present the chain, signing with that key.
-    let mut delegate_holder = SDJWTHolder::new(signature_verifier(), Some(delegate_signer), chain, SDJWTSerializationFormat::Compact).await?;
+    // Delegate Holder: present the verified chain, signing with that key.
+    let mut delegate_holder = SDJWTHolder::from_verified(&received, Some(delegate_signer))?;
     let presentation = delegate_holder.create_presentation(Map::new(), Some(nonce.clone()), Some(aud.clone())).await?;
 
     // Verifier: opt in to delegation, then verify.
@@ -430,7 +447,8 @@ given; without them it must only be well-formed. Its claims are in
 - A Delegate Holder that receives a chain must call
   `SDJWTVerifier::verify_delegation` with its expected `aud` and `nonce`, and
   compare the last entry of `delegation.cnfs` with its own key, before using
-  the chain. `SDJWTHolder::new` verifies only the Issuer signature.
+  the chain. Pass the result to `SDJWTHolder::from_verified`:
+  `SDJWTHolder::new` verifies only the Issuer signature.
 - `verified_claims["cnf"]` is the original Holder's key, bound by the Issuer,
   not the key of whoever presents the chain.
 - A Verifier accepts chains only with `with_delegation(true)`, and should
@@ -450,7 +468,8 @@ Array Disclosure and its nested Disclosures. Pass one entry per alternative
 to `holder.delegate_with_disclosures(entries, aud, nonce, options)`. The
 Holder preserves the original encodings and checks each alternative's
 references before signing. To withhold an optional nested Disclosure, leave it
-out of the entry. Top-level `iss`, `aud`, `exp`, `nbf` and `cnf`
+out of the entry. No object in them may repeat a member (RFC 7519 §4), as it
+would be ambiguous what is signed. Top-level `iss`, `aud`, `exp`, `nbf` and `cnf`
 must be in plaintext in the payload: the Holder refuses to sign an alternative
 that makes one of them selectively disclosable (RFC 9901 §9.7). Other
 implementations may not, so Verifiers should require every claim their policy depends on.

@@ -172,11 +172,11 @@ impl ProtectedHeader {
         });
         header.jwk = signer
             .jwk
-            .map(|jwk| match serde_json::to_value(jwk) {
-                Ok(Value::Object(jwk)) => Ok(jwk),
-                _ => Err(Error::DeserializationError(
-                    "Cannot serialize `jwk`".to_string(),
-                )),
+            .map(|jwk| {
+                let jwk = serde_json::to_value(jwk).unwrap_or_default();
+                crate::crypto_provider::check_public_jwk(&jwk)
+                    .map_err(|e| Error::InvalidInput(format!("The signer's `jwk` {e}")))?;
+                Ok(jwk.as_object().cloned().unwrap_or_default())
             })
             .transpose()?;
         header.jku = signer.jku;
@@ -255,7 +255,7 @@ pub enum SDJWTSignaturePolicy {
     Any,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct SDJWTCommon {
     serialization_format: SDJWTSerializationFormat,
     unverified_input_key_binding_jwt: Option<String>,

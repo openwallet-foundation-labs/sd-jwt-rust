@@ -7,6 +7,7 @@
 
 use crate::utils::fixtures::{HOLDER_JWK_KEY, HOLDER_KEY, ISSUER_KEY, ISSUER_PUBLIC_KEY};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header};
 use rstest::rstest;
 use sd_jwt_rs::error::{Error, Result};
@@ -103,6 +104,24 @@ async fn issuer_accepts_every_number_as_a_date() {
         .unwrap();
 }
 
+/// The attempt to add a signature to an SD-JWT with `claims`.
+async fn co_sign(claims: &Value) -> Result<String> {
+    let general_json = json!({
+        "payload": encode(claims),
+        "signatures": [{"protected": encode(&json!({"alg": "ES256"})), "signature": "c2ln"}],
+    });
+    SDJWTIssuer::new(Box::new(MustNotSign))
+        .add_signature(&general_json.to_string())
+        .await
+}
+
+#[pollster::test]
+async fn issuer_refuses_to_co_sign_a_secret_key_in_cnf() {
+    for jwk in secret_jwks() {
+        assert_refuses_a_key(co_sign(&json!({"cnf": {"jwk": jwk}})).await);
+    }
+}
+
 #[rstest]
 #[pollster::test]
 async fn issuer_refuses_to_co_sign_dates_that_are_no_numbers(
@@ -110,16 +129,178 @@ async fn issuer_refuses_to_co_sign_dates_that_are_no_numbers(
 ) {
     let mut claims = json!({"iss": "https://issuer.example.com"});
     claims[claim] = json!("2030-01-01");
-    let general_json = json!({
-        "payload": encode(&claims),
-        "signatures": [{"protected": encode(&json!({"alg": "ES256"})), "signature": "c2ln"}],
-    });
-    let error = SDJWTIssuer::new(Box::new(MustNotSign))
-        .add_signature(&general_json.to_string())
-        .await
-        .unwrap_err();
+    let error = co_sign(&claims).await.unwrap_err();
     assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
     assert!(error.to_string().contains(&format!("`{claim}`")), "{error}");
+}
+
+/// A made-up value of a private or secret member, which no error may repeat.
+const SECRET: &str = "c2VjcmV0LWtleS1tYXRlcmlhbA";
+
+/// JWKs with private or secret key material, one of a type that this library does not know.
+fn secret_jwks() -> Vec<Value> {
+    let mut jwks = vec![
+        json!({"kty": "oct", "k": SECRET}),
+        json!({"kty": "OKP", "crv": "Ed25519", "x": "eA", "d": SECRET}),
+        json!({"kty": "EC", "crv": "secp256k1", "x": "eA", "y": "eQ", "d": SECRET}),
+        json!({"kty": "RSA", "n": "bg", "e": "AQAB", "p": SECRET, "q": SECRET}),
+        json!({"kty": "AKP", "alg": "ML-DSA-44", "pub": "cA", "priv": SECRET}),
+    ];
+    let mut own = holder_cnf()["jwk"].clone();
+    own["d"] = json!(SECRET);
+    jwks.push(own);
+    jwks
+}
+
+fn assert_refuses_a_key<T: std::fmt::Debug>(result: Result<T>) {
+    let error = result.unwrap_err();
+    let is_expected = matches!(error, Error::InvalidInput(_));
+    #[cfg(feature = "delegate")]
+    let is_expected = is_expected || matches!(error, Error::InvalidDelegatePayload(_));
+    assert!(is_expected, "{error:?}");
+    assert!(!error.to_string().contains(SECRET), "{error}");
+}
+
+#[pollster::test]
+async fn issuer_refuses_a_secret_key_in_cnf() {
+    for jwk in secret_jwks() {
+        let claims = json!({"iss": "https://issuer.example.com", "cnf": {"jwk": jwk}});
+        assert_refuses_a_key(issue(Box::new(MustNotSign), claims).await);
+    }
+}
+
+#[rstest]
+#[case::text(json!("key-1"))]
+#[case::nothing(json!({}))]
+#[case::no_jwk(json!({"jwk": "key-1"}))]
+#[case::jwk_without_a_type(json!({"jwk": {"x": "eA"}}))]
+#[case::key_outside_jwk(json!({"kty": "OKP", "crv": "Ed25519", "x": "eA"}))]
+#[pollster::test]
+async fn issuer_refuses_a_cnf_that_binds_no_key(#[case] cnf: Value) {
+    let claims = json!({"iss": "https://issuer.example.com", "cnf": cnf});
+    let error = issue(Box::new(MustNotSign), claims).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
+    assert!(error.to_string().contains("`cnf"), "{error}");
+}
+
+#[rstest]
+#[case::jwk(holder_cnf())]
+#[case::key_id(json!({"kid": "holder-key-1"}))]
+#[case::unknown_key_type(json!({"jwk": {"kty": "AKP", "alg": "ML-DSA-44", "pub": "cA"}}))]
+// RFC 7517 §4: members that a key type does not define are ignored.
+#[case::members_of_other_key_types(json!({"jwk": {"kty": "EC", "crv": "P-256", "x": "eA", "y": "eQ", "p": "policy", "k": 1}}))]
+#[case::empty_private_member(json!({"jwk": {"kty": "OKP", "crv": "Ed25519", "x": "eA", "d": null}}))]
+#[pollster::test]
+async fn issuer_signs_a_cnf_with_a_public_key(#[case] cnf: Value) {
+    let claims = json!({"iss": "https://issuer.example.com", "cnf": cnf});
+    let sd_jwt = issue(signer(ISSUER_KEY), claims).await.unwrap();
+    assert_eq!(payload(&sd_jwt)["cnf"], cnf);
+}
+
+#[rstest]
+#[pollster::test]
+async fn issuer_refuses_every_private_member_of_an_rsa_key(
+    #[values("d", "p", "q", "dp", "dq", "qi", "oth")] member: &str,
+) {
+    let mut jwk = json!({"kty": "RSA", "n": "bg", "e": "AQAB"});
+    jwk[member] = json!(SECRET);
+    assert_refuses_a_key(issue(Box::new(MustNotSign), json!({"cnf": {"jwk": jwk}})).await);
+}
+
+#[pollster::test]
+async fn holder_refuses_a_secret_key_in_the_kb_jwt() {
+    for jwk in secret_jwks() {
+        let sd_jwt = signed(json!({"cnf": holder_cnf()}), &[]);
+        let result = SDJWTHolder::new(verifier(), Some(Box::new(MustNotSign)), sd_jwt, COMPACT)
+            .await
+            .unwrap()
+            .create_presentation_with_kb_claims(
+                Map::new(),
+                NONCE.to_owned(),
+                AUD.to_owned(),
+                as_map(json!({"cnf": {"jwk": jwk}})),
+            )
+            .await;
+        assert_refuses_a_key(result);
+    }
+}
+
+fn payload(jwt: &str) -> Value {
+    let payload = URL_SAFE_NO_PAD.decode(jwt.split('.').nth(1).unwrap());
+    serde_json::from_slice(&payload.unwrap()).unwrap()
+}
+
+#[pollster::test]
+async fn issuer_never_publishes_the_secret_part_of_the_holder_key() {
+    for jwk in secret_jwks() {
+        let holder_key: Jwk = serde_json::from_value(jwk).unwrap();
+        // `Jwk` already leaves out the private members of the types it knows, except of `oct`.
+        let keeps_secret = json!(holder_key).to_string().contains(SECRET);
+        let result = SDJWTIssuer::new(signer(ISSUER_KEY))
+            .issue_sd_jwt(
+                json!({"iss": "https://issuer.example.com"}),
+                ClaimsForSelectiveDisclosureStrategy::TopLevel,
+                Some(holder_key),
+                false,
+                COMPACT,
+            )
+            .await;
+        if keeps_secret {
+            assert_refuses_a_key(result);
+        } else {
+            assert!(!payload(&result.unwrap()).to_string().contains(SECRET));
+        }
+    }
+}
+
+/// Has a secret key in its header.
+struct SecretInHeader(Jwk);
+
+#[async_trait]
+impl SDJWTSigner for SecretInHeader {
+    fn header(&self) -> Result<SDJWTSignerHeader> {
+        Ok(SDJWTSignerHeader::new(DEFAULT_SIGNING_ALG).with_jwk(self.0.clone()))
+    }
+
+    async fn sign(&self, _: &[u8]) -> Result<Vec<u8>> {
+        panic!("signed what must be refused")
+    }
+}
+
+#[pollster::test]
+async fn no_signer_publishes_a_secret_key_in_its_header() {
+    for jwk in [
+        json!({"kty": "oct", "k": SECRET}),
+        json!({"kty": "EC", "crv": "secp256k1", "x": "eA", "y": "eQ", "d": SECRET}),
+    ] {
+        let jwk: Jwk = serde_json::from_value(jwk).unwrap();
+        let claims = json!({"iss": "https://issuer.example.com"});
+        assert_refuses_a_key(issue(Box::new(SecretInHeader(jwk.clone())), claims).await);
+
+        let sd_jwt = signed(json!({"cnf": holder_cnf()}), &[]);
+        assert_refuses_a_key(present(sd_jwt, Box::new(SecretInHeader(jwk)), json!({})).await);
+    }
+}
+
+#[cfg(feature = "delegate")]
+#[pollster::test]
+async fn holder_refuses_to_delegate_to_a_secret_key() {
+    for jwk in secret_jwks() {
+        let sd_jwt = signed(json!({"cnf": holder_cnf()}), &[]);
+        let result = SDJWTHolder::new(verifier(), Some(Box::new(MustNotSign)), sd_jwt, COMPACT)
+            .await
+            .unwrap()
+            .delegate(
+                vec![json!({"cnf": {"jwk": jwk}})],
+                AUD.to_owned(),
+                NONCE.to_owned(),
+                sd_jwt_rs::ClaimsToForward::None,
+                None,
+                sd_jwt_rs::ChainBindingMode::SdHash,
+            )
+            .await;
+        assert_refuses_a_key(result);
+    }
 }
 
 /// An SD-JWT with `payload` signed by the Issuer, and the Disclosures of `contents`.
@@ -334,6 +515,44 @@ async fn holder_refuses_to_delegate_without_forwarding_its_key(#[case] sd_jwt: S
         error.to_string().contains("`claims_to_disclose`"),
         "{error}"
     );
+}
+
+#[cfg(feature = "delegate")]
+#[rstest]
+#[case::payload(r#"["salt", {"limit": 1, "limit": 1000}]"#, None)]
+#[case::member_of_the_payload(r#"["salt", {"scope": {"limit": 1, "limit": 1000}}]"#, None)]
+#[case::element_of_the_payload(r#"["salt", {"scopes": [{"limit": 1, "limit": 1000}]}]"#, None)]
+#[case::escaped_name(r#"["salt", {"limit": 1, "l\u0069mit": 1000}]"#, None)]
+#[case::nested(
+    r#"["salt", {}]"#,
+    Some(r#"["salt", "scope", {"limit": 1, "limit": 1000}]"#)
+)]
+// With the feature `raw_value`, serde_json shows the text in it as if it was the object.
+#[case::raw_value(
+    r#"["salt", {"$serde_json::private::RawValue": "{\"limit\":1000}"}]"#,
+    None
+)]
+fn a_prepared_payload_must_not_be_ambiguous(#[case] outer: &str, #[case] nested: Option<&str>) {
+    let error = sd_jwt_rs::DelegateDisclosure::from_encoded(
+        URL_SAFE_NO_PAD.encode(outer),
+        nested
+            .iter()
+            .map(|raw| URL_SAFE_NO_PAD.encode(raw))
+            .collect(),
+    )
+    .err()
+    .expect("it is ambiguous what would be signed");
+    assert!(matches!(error, Error::InvalidDisclosure(_)), "{error:?}");
+    assert!(error.to_string().contains("ambiguous"), "{error}");
+}
+
+#[cfg(feature = "delegate")]
+#[test]
+fn a_prepared_payload_may_use_a_name_in_several_objects() {
+    let outer = r#"["salt", {"limit": 1, "a": {"limit": 2}, "b": [{"limit": 3}, {"limit": 4}, null, true, 1.5, -1]}]"#;
+    let prepared =
+        sd_jwt_rs::DelegateDisclosure::from_encoded(URL_SAFE_NO_PAD.encode(outer), vec![]).unwrap();
+    assert_eq!(prepared.payload().unwrap()["b"][1]["limit"], 4);
 }
 
 /// A chain whose link was signed by another implementation, with `payload` and `nested` Disclosures.

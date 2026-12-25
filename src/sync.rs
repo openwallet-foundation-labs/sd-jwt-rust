@@ -243,6 +243,17 @@ impl SDJWTHolder {
         crate::SDJWTHolder::new_unverified(sd_jwt_with_disclosures, serialization_format).map(Self)
     }
 
+    /// See [crate::SDJWTHolder::from_verified].
+    pub fn from_verified(
+        verified: &SDJWTVerifier,
+        key_binding_signer: Option<Box<dyn SDJWTSigner>>,
+    ) -> Result<Self> {
+        let signer = key_binding_signer.map(async_signer);
+        crate::SDJWTHolder::from_engine(verified.engine.clone(), None, signer)?
+            .finish_build_unverified()
+            .map(Self)
+    }
+
     /// See [crate::SDJWTHolder::create_presentation].
     pub fn create_presentation(
         &mut self,
@@ -352,6 +363,7 @@ pub struct SDJWTVerifier {
     pub delegation: Option<crate::SDJWTVerifiedDelegation>,
     /// See [crate::SDJWTVerifier::key_binding_claims].
     pub key_binding_claims: Option<Map<String, Value>>,
+    engine: crate::SDJWTCommon,
 }
 
 impl SDJWTVerifier {
@@ -361,6 +373,7 @@ impl SDJWTVerifier {
             #[cfg(feature = "delegate")]
             delegation: inner.delegation,
             key_binding_claims: inner.key_binding_claims,
+            engine: inner.sd_jwt_engine,
         }
     }
 }
