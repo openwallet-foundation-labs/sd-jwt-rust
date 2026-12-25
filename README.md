@@ -199,7 +199,7 @@ compare `verified_claims["aud"]` with your own identifier.
 
 A Verifier reports these failures with their own `Error` variants. The
 `component` is an `SDJWTComponent`: `IssuerJwt`, `KeyBindingJwt` (the KB-JWT)
-or, for a received delegation chain, `ChainLink(n)`, counted from 0:
+or, for a delegation chain, `ChainLink(n)`, counted from 0:
 
 | Variant | Returned when |
 |---|---|
@@ -210,10 +210,21 @@ or, for a received delegation chain, `ChainLink(n)`, counted from 0:
 | `MissingRequiredClaim(claim)` | A claim named in `with_required_claims` is absent, or its Disclosure was withheld |
 | `MissingKeyBinding` | Key Binding is expected, but the presentation has no KB-JWT |
 | `KeyBindingNotFresh(reason)` | `iat` of the KB-JWT is outside the accepted window |
-| `SignatureVerificationFailed` | The signature of the Issuer-signed JWT or the KB-JWT does not verify; a custom signature verifier should return it too. Several failing Issuer signatures under `SDJWTSignaturePolicy::Any` give one `InvalidInput`, see [Multiple Issuer signatures](#multiple-issuer-signatures) |
+| `InvalidSdHash` | `sd_hash` of the KB-JWT is missing or does not match: the KB-JWT was made for another SD-JWT, or for other Disclosures |
+| `AlgorithmNotAllowed { component, reason }` | `alg` is `none` or an HMAC, is not one of the signature verifier's `allowed_algs`, or does not fit the pinned Issuer key |
+| `SignatureVerificationFailed(component)` | The signature of the Issuer-signed JWT or the KB-JWT does not verify; a custom signature verifier should return it too, with `request.role.into()` as the component |
+| `TransactionMismatch(reason)` | A valid delegation chain does not answer the transactions passed to `verify_delegation_from_transaction_data` |
 
 Other failures are `InvalidInput` or a more specific variant, and the links of a
 delegation chain have their own `Chain...` variants, such as `ChainExpired`.
+Several failing Issuer signatures under `SDJWTSignaturePolicy::Any` give one
+`InvalidInput`, see [Multiple Issuer signatures](#multiple-issuer-signatures).
+If the builtin signature verifier has no algorithms for the Holder's
+signatures, a KB-JWT or a delegation link gives `KeyNotFound`.
+
+The messages do not repeat claim values, Disclosures or JWTs, so that these do
+not end up in logs. They may repeat claim names, digests, `alg`, `typ` and
+`kid`, which the sender chooses: they are escaped, but can be of any length.
 
 ### Claims that are always disclosed
 

@@ -633,6 +633,43 @@ fn missing_required_claim_has_its_own_error() {
 }
 
 #[test]
+fn unacceptable_alg_names_the_component() {
+    let presentation = presented_by_k1(COMPACT);
+    let (sd_jwt, kb_jwt) = presentation.rsplit_once('~').unwrap();
+    let with_alg = |jwt: &str, typ: &str, alg: &str| {
+        let header = json!({"alg": alg, "typ": typ}).to_string();
+        let (_, rest) = jwt.split_once('.').unwrap();
+        format!("{}.{rest}", URL_SAFE_NO_PAD.encode(header))
+    };
+    for alg in ["none", "HS256"] {
+        let issuer = with_alg(&presentation, "dc+sd-jwt", alg);
+        let holder = format!("{sd_jwt}~{}", with_alg(kb_jwt, "kb+jwt", alg));
+        for (input, expected) in [
+            (issuer, SDJWTComponent::IssuerJwt),
+            (holder, SDJWTComponent::KeyBindingJwt),
+        ] {
+            // The form of the KB-JWT is checked even when it is not verified.
+            for expect_key_binding in [true, false] {
+                let expect = |value: &str| expect_key_binding.then(|| value.to_owned());
+                let error = block_on(SDJWTVerifier::new(
+                    Box::new(builtin_verifier(&[K1])),
+                    input.clone(),
+                    expect(AUD),
+                    expect(NONCE),
+                    COMPACT,
+                ))
+                .err()
+                .expect("the Verifier rejects it");
+                assert!(
+                    matches!(&error, Error::AlgorithmNotAllowed { component, .. } if *component == expected),
+                    "{error:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn wrong_issuer_key_has_its_own_error() {
     let wrong_issuer_key = SDJWTSignatureVerifierBuiltin::new(ALGS, Some(ALGS))
         .with_issuer_verifying_key(SDJWTKeyWithAlg::new(
@@ -650,7 +687,10 @@ fn wrong_issuer_key_has_its_own_error() {
     .unwrap_err();
 
     assert!(
-        matches!(error, Error::SignatureVerificationFailed),
+        matches!(
+            error,
+            Error::SignatureVerificationFailed(SDJWTComponent::IssuerJwt)
+        ),
         "{error:?}"
     );
 }

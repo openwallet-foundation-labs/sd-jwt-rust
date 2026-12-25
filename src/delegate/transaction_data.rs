@@ -61,6 +61,27 @@ fn invalid(message: &str) -> Error {
     Error::InvalidInput(format!("Invalid delegation transaction: {message}"))
 }
 
+fn mismatch(reason: impl Into<String>) -> Error {
+    Error::TransactionMismatch(reason.into())
+}
+
+/// The error for a request that no algorithm of `tried` fits; a common reason is returned unchanged.
+fn refusal(mut tried: Vec<(Algorithm, Error)>) -> Error {
+    let reasons: Vec<String> = tried.iter().map(|(_, e)| e.to_string()).collect();
+    if reasons.is_empty() {
+        return invalid("no common hash algorithm");
+    }
+    if reasons.iter().all(|reason| *reason == reasons[0]) {
+        return tried.swap_remove(0).1;
+    }
+    let named: Vec<String> = tried
+        .iter()
+        .zip(&reasons)
+        .map(|((algorithm, _), reason)| format!("{}: {reason}", algorithm.name()))
+        .collect();
+    invalid(&named.join("; "))
+}
+
 impl DelegateTransactionData {
     pub fn new(
         credential_ids: Vec<String>,
@@ -191,9 +212,6 @@ impl DelegateTransactionRequest {
         if self.transactions.is_empty() || self.transactions.len() > MAX_DELEGATE_ALTERNATIVES {
             return Err(invalid("invalid transaction count"));
         }
-        if !self.allowed(algorithm) {
-            return Err(invalid("incompatible hash algorithm"));
-        }
         let mut disclosures = Vec::new();
         for t in &self.transactions {
             if !t.transaction.credential_ids.contains(&self.credential_id) {
@@ -250,14 +268,14 @@ impl DelegateTransactionRequest {
         &self,
         choice: Option<Algorithm>,
     ) -> Result<(Algorithm, LinkAlternatives, Map<String, Value>)> {
-        let mut result = Err(invalid("no common hash algorithm"));
+        let mut tried = Vec::new();
         // Nested digests may match only one of the allowed algorithms.
         for alg in [Algorithm::Sha256, Algorithm::Sha384, Algorithm::Sha512] {
             if choice.is_some_and(|selected| selected != alg) || !self.allowed(alg) {
                 continue;
             }
             match self.alternatives(alg) {
-                Err(e) => result = Err(e),
+                Err(e) => tried.push((alg, e)),
                 Ok(alternatives) => {
                     let mut claims = Map::new();
                     if self.transaction_hashing == TransactionHashing::OpenId4Vp {
@@ -270,17 +288,28 @@ impl DelegateTransactionRequest {
                 }
             }
         }
-        result
+        Err(refusal(tried))
     }
 
-    pub(crate) fn check_link(&self, link: &ChainLink) -> Result<()> {
-        let expected = self.alternatives(component_digest_algorithm(&link.payload)?)?;
+    /// Matches the verified `n`-th link to this request, whose own mistakes are not a mismatch.
+    pub(crate) fn check_link(&self, n: usize, link: &ChainLink) -> Result<()> {
+        let digest_algorithm = component_digest_algorithm(&link.payload)?;
+        self.prepare(None).map_err(|e| match e {
+            Error::InvalidInput(_) => e,
+            e => invalid(&e.to_string()),
+        })?;
+        if !self.allowed(digest_algorithm) {
+            return Err(mismatch("the request does not allow its `_sd_alg`"));
+        }
+        let expected = self
+            .alternatives(digest_algorithm)
+            .map_err(|e| mismatch(format!("the request does not fit its `_sd_alg`: {e}")))?;
         let stubs = link
             .payload
             .get(DELEGATE_PAYLOAD_KEY)
             .and_then(Value::as_array)
-            .ok_or_else(|| invalid("missing alternatives"))?;
-        if (self.requires_key_binding() && !link_binds_a_key(link)?)
+            .ok_or_else(|| mismatch("missing alternatives"))?;
+        if (self.requires_key_binding() && !link_binds_a_key(n, link)?)
             || !expected.stubs.iter().all(|stub| stubs.contains(stub))
             || link.disclosures.len() != expected.disclosures.len()
             || !expected
@@ -288,21 +317,27 @@ impl DelegateTransactionRequest {
                 .iter()
                 .all(|raw| link.disclosures.contains(raw))
         {
-            return Err(invalid("response does not match request"));
+            return Err(mismatch("other Delegate Payloads, or none bound to a key"));
         }
         if self.transaction_hashing == TransactionHashing::OpenId4Vp {
             let algorithm = match link.payload.get("transaction_data_hashes_alg") {
-                Some(Value::String(name)) => Algorithm::from_name(name)?,
-                None if !self.advertised() => Algorithm::Sha256,
-                _ => return Err(invalid("missing or invalid transaction hash algorithm")),
-            };
+                Some(Value::String(name)) => Algorithm::from_name(name).ok(),
+                None if !self.advertised() => Some(Algorithm::Sha256),
+                _ => None,
+            }
+            .ok_or_else(|| mismatch("missing or invalid `transaction_data_hashes_alg`"))?;
             let hashes = link
                 .payload
                 .get("transaction_data_hashes")
                 .and_then(Value::as_array)
-                .ok_or_else(|| invalid("missing or invalid transaction hashes"))?;
-            if !self.allowed(algorithm) || !self.hashes_match(algorithm, hashes) {
-                return Err(invalid("transaction hashes do not match"));
+                .ok_or_else(|| mismatch("missing or invalid `transaction_data_hashes`"))?;
+            if !self.allowed(algorithm) {
+                return Err(mismatch(
+                    "the request does not allow its `transaction_data_hashes_alg`",
+                ));
+            }
+            if !self.hashes_match(algorithm, hashes) {
+                return Err(mismatch("other `transaction_data_hashes`"));
             }
         }
         Ok(())

@@ -7,7 +7,7 @@
 mod disclosure;
 #[cfg(feature = "delegate-transaction-data")]
 pub(crate) mod transaction_data;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, SDJWTComponent};
 use crate::utils::jwt_payload_decode;
 use crate::{
     SDJWTCommon, SDJWTDigestAlgorithm, CNF_KEY, COMBINED_SERIALIZATION_FORMAT_SEPARATOR,
@@ -313,9 +313,10 @@ pub(crate) fn delegate_payload_digests(link: &ChainLink) -> Result<Vec<Option<St
         .collect())
 }
 
-/// Whether the link binds a key, i.e. its `typ` is `kb-sd-jwt+kb`.
-pub(crate) fn link_binds_a_key(link: &ChainLink) -> Result<bool> {
-    Ok(SDJWTCommon::parse_protected_header(&link.jwt)?.typ() == Some(KB_SD_JWT_KB_TYP_HEADER))
+/// Whether the `n`-th link binds a key, i.e. its `typ` is `kb-sd-jwt+kb`.
+pub(crate) fn link_binds_a_key(n: usize, link: &ChainLink) -> Result<bool> {
+    let header = SDJWTCommon::parse_protected_header(&link.jwt, SDJWTComponent::ChainLink(n))?;
+    Ok(header.typ() == Some(KB_SD_JWT_KB_TYP_HEADER))
 }
 
 /// The digest of the `index`-th alternative that has a Disclosure in the link's segment, in array order, as a Verifier reports it; `None` for an inline one.

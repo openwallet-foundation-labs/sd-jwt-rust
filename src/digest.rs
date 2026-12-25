@@ -31,7 +31,7 @@ impl SDJWTDigestAlgorithm {
             "sha-384" => Ok(Self::Sha384),
             "sha-512" => Ok(Self::Sha512),
             _ => Err(Error::InvalidInput(format!(
-                "Unsupported SD-JWT hash algorithm: {name}"
+                "Unsupported SD-JWT hash algorithm: {name:?}"
             ))),
         }
     }

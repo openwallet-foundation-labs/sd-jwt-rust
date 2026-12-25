@@ -1325,6 +1325,64 @@ async fn transaction_with_a_selectively_disclosable_exp_is_refused() {
     assert_names_claim(result, "exp");
 }
 
+/// The error for a request whose one transaction delegates `disclosure` under `algorithms`.
+#[cfg(feature = "delegate-transaction-data")]
+fn refused_request(
+    disclosure: DelegateDisclosure,
+    algorithms: &[&str],
+    credential_id: &str,
+) -> Error {
+    use sd_jwt_rs::{
+        DelegateFormat, DelegateTransactionData, DelegateTransactionRequest, TransactionHashing,
+    };
+    let transaction =
+        DelegateTransactionData::new(vec!["car".to_owned()], DelegateFormat::DsdJwtKb, disclosure)
+            .unwrap()
+            .with_hash_algorithms(algorithms.iter().map(|a| a.to_string()).collect())
+            .unwrap();
+    DelegateTransactionRequest {
+        credential_id: credential_id.to_owned(),
+        transactions: vec![transaction.encode().unwrap()],
+        transaction_hashing: TransactionHashing::Disabled,
+    }
+    .delegate_payloads()
+    .unwrap_err()
+}
+
+#[cfg(feature = "delegate-transaction-data")]
+#[test]
+fn refused_request_gives_the_reason_for_every_algorithm() {
+    // The nested digest fits SHA-256 only, so only that attempt gets as far as `exp`.
+    let exp = encode(json!(["salt", "exp", 4102444800u64]));
+    let mut payload = bound_payload("a");
+    payload["_sd"] = json!([sha256(&exp)]);
+    let disclosure = || prepared(payload.clone(), &[&exp]);
+
+    let one = refused_request(disclosure(), &["sha-256"], "car");
+    assert_names_claim(Err::<(), _>(one), "exp");
+
+    let error = refused_request(disclosure(), &["sha-256", "sha-512"], "car");
+    assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
+    let message = error.to_string();
+    assert!(message.contains("sha-256: "), "{message}");
+    assert!(message.contains("`exp`"), "{message}");
+    assert!(message.contains("sha-512: "), "{message}");
+    assert!(!message.contains("sha-384"), "{message}");
+}
+
+#[cfg(feature = "delegate-transaction-data")]
+#[test]
+fn refused_request_gives_a_common_reason_once() {
+    // A payload that is not bound to a key does not fit dSD-JWT+KB, whatever the algorithm.
+    let unbound = || prepared(json!({"name": "a"}), &[]);
+    let cases = [("car", unbound()), ("other", unbound())];
+    for (credential_id, disclosure) in cases {
+        let one = refused_request(disclosure.clone(), &["sha-256"], credential_id);
+        let two = refused_request(disclosure, &["sha-256", "sha-512"], credential_id);
+        assert_eq!(two.to_string(), one.to_string());
+    }
+}
+
 /// A chain whose one alternative has the selectively disclosable claims `merchant` and
 /// `address`, the latter with a nested `city`; returned with these three Disclosures.
 async fn chain_with_nested_disclosures(binding_mode: ChainBindingMode) -> (String, [String; 3]) {

@@ -174,16 +174,13 @@ impl DisclosureProcessor<'_> {
             }
 
             if let Some(value_for_digest) = self.disclosures.get(digest) {
-                let disclosure =
-                    value_for_digest
-                        .as_array()
-                        .ok_or(Error::InvalidArrayDisclosureObject(
-                            value_for_digest.to_string(),
-                        ))?;
+                let disclosure = value_for_digest.as_array().ok_or_else(|| {
+                    Error::InvalidArrayDisclosureObject("Disclosure must be an array".to_string())
+                })?;
                 if disclosure.len() != 3 {
                     return Err(Error::InvalidDisclosure(format!(
-                        "Object-property Disclosure must be a 3-element array [salt, name, value]: {}",
-                        value_for_digest
+                        "Object-property Disclosure must be [salt, name, value], found {} elements",
+                        disclosure.len()
                     )));
                 }
                 Self::validate_salt(&disclosure[0])?;
@@ -220,16 +217,13 @@ impl DisclosureProcessor<'_> {
         }
 
         if let Some(value_for_digest) = self.disclosures.get(digest) {
-            let disclosure =
-                value_for_digest
-                    .as_array()
-                    .ok_or(Error::InvalidArrayDisclosureObject(
-                        value_for_digest.to_string(),
-                    ))?;
+            let disclosure = value_for_digest.as_array().ok_or_else(|| {
+                Error::InvalidArrayDisclosureObject("Disclosure must be an array".to_string())
+            })?;
             if disclosure.len() != 2 {
                 return Err(Error::InvalidArrayDisclosureObject(format!(
-                    "Array-element Disclosure must be a 2-element array [salt, value]: {}",
-                    value_for_digest
+                    "Array-element Disclosure must be [salt, value], found {} elements",
+                    disclosure.len()
                 )));
             }
 
