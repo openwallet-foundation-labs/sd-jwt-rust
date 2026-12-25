@@ -195,6 +195,25 @@ The Verifier does not check an `aud` in the Issuer-signed JWT, because
 `expected_aud` applies only to the Key Binding JWT. If your Issuers set `aud`,
 compare `verified_claims["aud"]` with your own identifier.
 
+### Explicit typing
+
+An SD-JWT can be mistaken for another kind of JWT that the same Issuer signs.
+RFC 9901 §9.11 recommends that the Issuer sets the `typ` header parameter and
+that the Verifier checks it. The Verifier does so only if you name the expected
+type, or several, any of which is accepted:
+
+```rust
+let issuer = SDJWTIssuer::new(issuer_signer).with_typ("dc+sd-jwt");
+
+let options = SDJWTVerifierOptions::default().with_expected_typ(&["dc+sd-jwt", "vc+sd-jwt"]);
+```
+
+Case and a leading `application/` do not matter (RFC 7515 §4.1.9). With several
+Issuer signatures, one with another `typ` counts as a failed signature. In a
+delegation chain, the option is about the Issuer-signed JWT; the `typ` of a link
+and of the KB-JWT is always checked. A Holder can use the option with
+`SDJWTVerifier::new_with_options` and `SDJWTHolder::from_verified`.
+
 ### Verification errors
 
 A Verifier reports these failures with their own `Error` variants. The
@@ -212,6 +231,7 @@ or, for a delegation chain, `ChainLink(n)`, counted from 0:
 | `KeyBindingNotFresh(reason)` | `iat` of the KB-JWT is outside the accepted window |
 | `InvalidSdHash` | `sd_hash` of the KB-JWT is missing or does not match: the KB-JWT was made for another SD-JWT, or for other Disclosures |
 | `AlgorithmNotAllowed { component, reason }` | `alg` is `none` or an HMAC, is not one of the signature verifier's `allowed_algs`, or does not fit the pinned Issuer key |
+| `IssuerTypMismatch { found }` | `typ` of the Issuer-signed JWT is missing or is none of those named in `with_expected_typ` |
 | `SignatureVerificationFailed(component)` | The signature of the Issuer-signed JWT or the KB-JWT does not verify; a custom signature verifier should return it too, with `request.role.into()` as the component |
 | `TransactionMismatch(reason)` | A valid delegation chain does not answer the transactions passed to `verify_delegation_from_transaction_data` |
 

@@ -112,6 +112,10 @@ pub enum Error {
         reason: String,
     },
 
+    /// The Issuer-signed JWT has none of the `typ` values the Verifier expects.
+    #[error("typ mismatch on the Issuer-signed JWT: found {found:?}")]
+    IssuerTypMismatch { found: Option<String> },
+
     /// The signature of the Issuer-signed JWT or the KB-JWT does not verify.
     #[error("signature verification failed for {0}")]
     SignatureVerificationFailed(SDJWTComponent),
