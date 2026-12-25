@@ -285,6 +285,16 @@ Holder signs nothing and returns an `Error::InvalidInput`.
 `SDJWTHolder::create_presentation_with_kb_claims` adds claims to the Key
 Binding JWT, for example the hashes of OpenID4VP `transaction_data`:
 
+### Holding what is already verified
+
+`SDJWTHolder::from_verified` takes the result of an `SDJWTVerifier` instead of
+verifying the Issuer signature again, as often as needed:
+
+```rust
+let verified = SDJWTVerifier::new(signature_verifier, sd_jwt, None, None, SDJWTSerializationFormat::Compact).await?;
+let mut holder = SDJWTHolder::from_verified(&verified, Some(holder_signer))?;
+```
+
 ```rust
 let kb_claims = json!({"transaction_data_hashes": [hash], "transaction_data_hashes_alg": "sha-256"});
 let presentation = holder.create_presentation_with_kb_claims(
@@ -376,11 +386,11 @@ async fn delegate_present_verify() -> Result<()> {
     let chain = holder.delegate(vec![payload], link_aud.clone(), link_nonce.clone(), claims, None, ChainBindingMode::SdHash).await?;
 
     // Delegate Holder: verify the received chain and that it binds its own key.
-    let received = SDJWTVerifier::verify_delegation(signature_verifier(), chain.clone(), Some(link_aud), Some(link_nonce), SDJWTSerializationFormat::Compact, SDJWTVerifierOptions::default()).await?;
-    assert_eq!(received.delegation.unwrap().cnfs.last(), Some(&vec![delegate_jwk]));
+    let received = SDJWTVerifier::verify_delegation(signature_verifier(), chain, Some(link_aud), Some(link_nonce), SDJWTSerializationFormat::Compact, SDJWTVerifierOptions::default()).await?;
+    assert_eq!(received.delegation.as_ref().unwrap().cnfs.last(), Some(&vec![delegate_jwk]));
 
-    // Delegate Holder: present the chain, signing with that key.
-    let mut delegate_holder = SDJWTHolder::new(signature_verifier(), Some(delegate_signer), chain, SDJWTSerializationFormat::Compact).await?;
+    // Delegate Holder: present the verified chain, signing with that key.
+    let mut delegate_holder = SDJWTHolder::from_verified(&received, Some(delegate_signer))?;
     let presentation = delegate_holder.create_presentation(Map::new(), Some(nonce.clone()), Some(aud.clone())).await?;
 
     // Verifier: opt in to delegation, then verify.
@@ -430,7 +440,8 @@ given; without them it must only be well-formed. Its claims are in
 - A Delegate Holder that receives a chain must call
   `SDJWTVerifier::verify_delegation` with its expected `aud` and `nonce`, and
   compare the last entry of `delegation.cnfs` with its own key, before using
-  the chain. `SDJWTHolder::new` verifies only the Issuer signature.
+  the chain. Pass the result to `SDJWTHolder::from_verified`:
+  `SDJWTHolder::new` verifies only the Issuer signature.
 - `verified_claims["cnf"]` is the original Holder's key, bound by the Issuer,
   not the key of whoever presents the chain.
 - A Verifier accepts chains only with `with_delegation(true)`, and should

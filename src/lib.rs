@@ -255,7 +255,7 @@ pub enum SDJWTSignaturePolicy {
     Any,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct SDJWTCommon {
     serialization_format: SDJWTSerializationFormat,
     unverified_input_key_binding_jwt: Option<String>,

@@ -150,7 +150,7 @@ pub struct SDJWTVerifiedDelegation {
 }
 
 pub struct SDJWTVerifier {
-    sd_jwt_engine: SDJWTCommon,
+    pub(crate) sd_jwt_engine: SDJWTCommon,
 
     sd_jwt_payload: Map<String, Value>,
     holder_public_key_payload: Option<Map<String, Value>>,
@@ -256,6 +256,7 @@ impl SDJWTVerifier {
             verifier
                 .verify_chain(&chain, false, key_binding, &options)
                 .await?;
+            verifier.sd_jwt_engine.delegation_chain = Some(chain);
             return Ok(verifier);
         }
         verifier.verify_issuer_component(&options).await?;
@@ -279,7 +280,8 @@ impl SDJWTVerifier {
     /// `expected_aud`/`expected_nonce` (both or neither) are compared with the
     /// last link's `aud` and `nonce`. Input that is not a chain, or that ends
     /// in a KB-JWT, is rejected. `verified_claims` holds the Issuer's claims
-    /// only; the Delegate Payloads are in `delegation`.
+    /// only; the Delegate Payloads are in `delegation`. To present the chain or
+    /// delegate it further, use [`crate::SDJWTHolder::from_verified`].
     #[cfg(feature = "delegate")]
     pub async fn verify_delegation(
         signature_verifier: Box<dyn SDJWTSignatureVerifier>,
@@ -298,7 +300,6 @@ impl SDJWTVerifier {
             options,
         )
         .await
-        .map(|(verified, _)| verified)
     }
 
     /// Verify a compact delegation and match its final link to the original request.
@@ -316,7 +317,7 @@ impl SDJWTVerifier {
                 "Expected a delegation audience and nonce".into(),
             ));
         }
-        let (verified, chain) = Self::receive_chain(
+        let verified = Self::receive_chain(
             signature_verifier,
             dsd_jwt,
             Some(expected_aud),
@@ -325,11 +326,12 @@ impl SDJWTVerifier {
             options,
         )
         .await?;
-        let (n, link) = chain
-            .links
+        let (n, link) = verified
+            .sd_jwt_engine
+            .delegation_chain
             .iter()
-            .enumerate()
-            .next_back()
+            .flat_map(|chain| chain.links.iter().enumerate())
+            .last()
             .ok_or_else(|| Error::InvalidInput("Missing delegation link".into()))?;
         request.check_link(n, link)?;
         Ok(verified)
@@ -343,7 +345,7 @@ impl SDJWTVerifier {
         expected_nonce: Option<String>,
         serialization_format: SDJWTSerializationFormat,
         options: SDJWTVerifierOptions,
-    ) -> Result<(Self, DelegationChain)> {
+    ) -> Result<Self> {
         Self::require_aud_nonce_pair(&expected_aud, &expected_nonce)?;
         if serialization_format != SDJWTSerializationFormat::Compact {
             return Err(Error::InvalidInput(
@@ -364,7 +366,8 @@ impl SDJWTVerifier {
         verifier
             .verify_chain(&chain, true, expected_aud.zip(expected_nonce), &options)
             .await?;
-        Ok((verifier, chain))
+        verifier.sd_jwt_engine.delegation_chain = Some(chain);
+        Ok(verifier)
     }
 
     fn require_aud_nonce_pair(
