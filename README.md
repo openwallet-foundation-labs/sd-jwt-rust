@@ -75,7 +75,7 @@ async fn issue_present_verify(
 
 `cargo run --example issue_present_verify` runs this with demo keys. The API is
 asynchronous but needs no particular runtime, and there is a
-[synchronous one](https://docs.rs/sd-jwt-rs/latest/sd_jwt_rs/guide/synchronous/index.html) too.
+[synchronous one](src/guide/synchronous.md) too.
 
 ## What is supported
 
@@ -112,23 +112,23 @@ its draft. The [changelog](CHANGELOG.md) says how to migrate from 0.7.
 - **Say what you require.** Withheld claims are simply absent. Name those you need, such
   as `exp`, with `SDJWTVerifierOptions::with_required_claims`.
 - **Tie keys to Issuers.** The builtin signature verifier does not look at `iss`. If you
-  trust several Issuers, [check it yourself](https://docs.rs/sd-jwt-rs/latest/sd_jwt_rs/guide/verifying/index.html#the-issuer).
+  trust several Issuers, [check it yourself](src/guide/verifying.md#the-issuer).
 
 ## Documentation
 
 | Guide | What it covers |
 |---|---|
-| [Issuing](https://docs.rs/sd-jwt-rs/latest/sd_jwt_rs/guide/issuing/index.html) | Which claims are disclosable, `typ`, digest algorithms, co-signing |
-| [Presenting](https://docs.rs/sd-jwt-rs/latest/sd_jwt_rs/guide/presenting/index.html) | Choosing claims, extra claims in the Key Binding JWT |
-| [Verifying](https://docs.rs/sd-jwt-rs/latest/sd_jwt_rs/guide/verifying/index.html) | Freshness, required claims, `typ`, errors |
-| [Signers](https://docs.rs/sd-jwt-rs/latest/sd_jwt_rs/guide/signers/index.html) | Keys in memory, in a keystore, in an HSM or KMS |
-| [Synchronous API](https://docs.rs/sd-jwt-rs/latest/sd_jwt_rs/guide/synchronous/index.html) | The API without `async` |
-| [WebAssembly](https://docs.rs/sd-jwt-rs/latest/sd_jwt_rs/guide/webassembly/index.html) | What differs on `wasm32-unknown-unknown` |
-| [Delegation](https://docs.rs/sd-jwt-rs/latest/sd_jwt_rs/guide/delegation/index.html) | Delegate SD-JWT chains, and what a Verifier must check |
-| [Delegation transactions](https://docs.rs/sd-jwt-rs/latest/sd_jwt_rs/guide/transactions/index.html) | OpenID4VP `transaction_data` |
+| [Issuing](src/guide/issuing.md) | Which claims are disclosable, `typ`, digest algorithms, co-signing |
+| [Presenting](src/guide/presenting.md) | Choosing claims, extra claims in the Key Binding JWT |
+| [Verifying](src/guide/verifying.md) | Freshness, required claims, `typ`, errors |
+| [Signers](src/guide/signers.md) | Keys in memory, in a keystore, in an HSM or KMS |
+| [Synchronous API](src/guide/synchronous.md) | The API without `async` |
+| [WebAssembly](src/guide/webassembly.md) | What differs on `wasm32-unknown-unknown` |
+| [Delegation](src/guide/delegation.md) | Delegate SD-JWT chains, and what a Verifier must check |
+| [Delegation transactions](src/guide/transactions.md) | OpenID4VP `transaction_data` |
 
-The [API reference](https://docs.rs/sd-jwt-rs) is on docs.rs. The sources of the guides are in
-[src/guide](src/guide).
+The guides are written for docs.rs, which shows them next to the
+[API reference](https://docs.rs/sd-jwt-rs) from version 0.8.
 
 ## Contributing
 
