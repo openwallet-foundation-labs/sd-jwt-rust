@@ -11,7 +11,7 @@ documentation = "https://docs.rs/sd-jwt-rs"
 homepage = "https://github.com/openwallet-foundation-labs/sd-jwt-rust"
 
 [package.metadata.docs.rs]
-features = ["sync"]
+features = ["sync", "delegate", "delegate-transaction-data"]
 
 [features]
 default = ["rust_crypto"]
