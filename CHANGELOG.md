@@ -101,6 +101,7 @@ This release implements RFC 9901 for the Issuer, Holder and Verifier, and makes 
 
 ### Changed
 
+- The crate is licensed under Apache-2.0 only; 0.7.1 declared "Apache-2.0 OR MIT"
 - An `aud` claim in the Issuer-signed JWT is accepted and not checked; compare `verified_claims["aud"]` yourself. `iss` is no longer required (#63, #85)
 - The KB-JWT `aud` must be a single string (#85)
 - The Verifier checks `exp` and `nbf` after the Disclosures are applied, so selectively disclosed values are checked too. It also reads the Holder's key from the processed payload, so a selectively disclosed `cnf` works (#85)
