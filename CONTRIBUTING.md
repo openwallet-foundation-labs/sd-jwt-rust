@@ -42,3 +42,23 @@ We use GitHub issues to track public bugs. Report a bug by opening a new issue i
 - What you expected would happen
 - What actually happens
 - Notes (possibly including why you think this might be happening, or stuff you tried that didn't work)
+
+## Releasing
+
+For maintainers. Publishing to crates.io needs an [owner of the crate](https://crates.io/crates/sd-jwt-rs).
+
+1. In a pull request, set the version in `Cargo.toml` and give its section in `CHANGELOG.md` the release date: `## [0.8.0] - 2027-01-15`.
+2. Once it is merged, tag that commit on `main` and push the tag:
+
+    ```shell
+    git tag v0.8.0 && git push origin v0.8.0
+    ```
+
+3. Wait for the [Release workflow](.github/workflows/release.yml). It stops if the tag is not on `main`, if the tag, `Cargo.toml` and `CHANGELOG.md` disagree, or if a test fails. Otherwise it drafts the GitHub release from the changelog.
+4. An owner of the crate publishes the tag. A version on crates.io cannot be replaced, only yanked:
+
+    ```shell
+    git switch --detach v0.8.0 && cargo publish
+    ```
+
+5. Publish the draft on GitHub, so that nobody is told about a version that is not on crates.io yet.

@@ -862,7 +862,7 @@ mod tests {
         // A signer must not mint tokens SD-JWT never accepts (`none`, symmetric `HS*`)
         // or under an algorithm jsonwebtoken does not know.
         let err = SDJWTSignerBuiltin::new(SDJWTKeyWithAlg::new(
-            EncodingKey::from_secret(b"secret"),
+            EncodingKey::from_secret(b"secret").unwrap(),
             "HS256",
         ))
         .err()
