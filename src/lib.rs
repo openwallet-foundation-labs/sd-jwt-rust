@@ -2,6 +2,59 @@
 // https://www.dsr-corporation.com
 // SPDX-License-Identifier: Apache-2.0
 
+//! Selective Disclosure for JSON Web Tokens (SD-JWT,
+//! [RFC 9901](https://www.rfc-editor.org/rfc/rfc9901.html)), for Issuers, Holders and Verifiers.
+//!
+//! An Issuer signs all claims once. The Holder then decides, for each Verifier, which of
+//! them to disclose, and the Verifier can still check that the Issuer signed them.
+//!
+#![doc = include_str!("../assets/sd-jwt-flow.svg")]
+//!
+//! # Where to start
+//!
+//! | Role | Type | Guide |
+//! |---|---|---|
+//! | Issuer | [`SDJWTIssuer`] | [`guide::issuing`] |
+//! | Holder | [`SDJWTHolder`] | [`guide::presenting`] |
+//! | Verifier | [`SDJWTVerifier`] | [`guide::verifying`] |
+//!
+//! Keys come in through an [`SDJWTSigner`] and an [`SDJWTSignatureVerifier`], see
+//! [`guide::signers`]. The other topics are in the [`guide`].
+//!
+//! ```
+//! # mod support { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/guide/support.rs")); }
+//! # use support::*;
+//! # #[pollster::main] async fn main() -> Result<()> {
+//! # let (issuer_key, issuer_public_key) = (EncodingKey::from_ec_pem(ISSUER_KEY.as_bytes()).unwrap(), DecodingKey::from_ec_pem(ISSUER_PUBLIC_KEY.as_bytes()).unwrap());
+//! // Issuer: sign two claims, both selectively disclosable.
+//! let signer = SDJWTSignerBuiltin::new(SDJWTKeyWithAlg::new(issuer_key, "ES256"))?;
+//! let sd_jwt = SDJWTIssuer::new(Box::new(signer))
+//!     .issue_sd_jwt(
+//!         json!({"given_name": "John", "birthdate": "1940-01-01"}),
+//!         ClaimsForSelectiveDisclosureStrategy::TopLevel,
+//!         None,  // no Key Binding
+//!         false, // no decoy digests
+//!         SDJWTSerializationFormat::Compact,
+//!     )
+//!     .await?;
+//!
+//! // Holder: disclose one of them. Without Key Binding there is no signature to make.
+//! let mut holder = SDJWTHolder::new_unverified(sd_jwt, SDJWTSerializationFormat::Compact)?;
+//! let disclose = json!({"given_name": true}).as_object().unwrap().clone();
+//! let presentation = holder.create_presentation(disclose, None, None).await?;
+//!
+//! // Verifier: check the Issuer's signature and the Disclosures.
+//! let trusted = SDJWTSignatureVerifierBuiltin::new(&["ES256"], None)
+//!     .with_issuer_verifying_key(SDJWTKeyWithAlg::new(issuer_public_key, "ES256"))?;
+//! let format = SDJWTSerializationFormat::Compact;
+//! let verifier = SDJWTVerifier::new(Box::new(trusted), presentation, None, None, format).await?;
+//! assert_eq!(verifier.verified_claims, json!({"given_name": "John"}));
+//! # Ok(()) }
+//! ```
+//!
+//! The [README](https://github.com/openwallet-foundation-labs/sd-jwt-rust#readme) has an example
+//! with Key Binding, the cargo features, and what to check before production use.
+
 use crate::error::{Error, SDJWTComponent};
 use crate::utils::{
     base64_standard_decode, base64_standard_encode, base64url_decode, is_same_media_type,
@@ -42,6 +95,8 @@ pub use delegate::transaction_data::{
 pub mod digest;
 mod disclosure;
 pub mod error;
+#[cfg(any(doc, doctest))]
+pub mod guide;
 pub mod holder;
 pub mod issuer;
 mod processing;

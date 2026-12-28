@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 330" width="760" height="330" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" text-anchor="middle">
+<title id="t">How an SD-JWT travels from the Issuer to the Holder and the Verifier</title>
+<desc id="d">The Issuer signs a JWT and adds a Disclosure for each of given_name, birthdate and address. The Holder presents only the Disclosure of given_name and signs a Key Binding JWT. The Verifier gets given_name and learns nothing about the other two claims except their digests.</desc>
+<style>.q{fill:#656d76}@media (prefers-color-scheme:dark){.q{fill:#9198a1}}</style>
+<g stroke="#8b949e" stroke-width="1.5" fill="none">
+<path d="M100 78v36M94 107l6 8 6-8"/>
+<path d="M100 178v36M94 207l6 8 6-8"/>
+</g>
+<g fill="#57606a">
+<rect x="20" y="20" width="160" height="58" rx="8"/>
+<rect x="20" y="120" width="160" height="58" rx="8"/>
+<rect x="20" y="220" width="160" height="58" rx="8"/>
+</g>
+<g fill="#ffffff" font-weight="600" font-size="15">
+<text x="100" y="45">Issuer</text>
+<text x="100" y="145">Holder</text>
+<text x="100" y="245">Verifier</text>
+</g>
+<g fill="#ffffff" font-size="12">
+<text x="100" y="64">signs the claims</text>
+<text x="100" y="164">picks what to disclose</text>
+<text x="100" y="264">checks and reads</text>
+</g>
+<g fill="#6e56cf">
+<rect x="204" y="30" width="148" height="38" rx="6"/>
+<rect x="204" y="130" width="148" height="38" rx="6"/>
+<rect x="652" y="130" width="88" height="38" rx="6"/>
+</g>
+<g fill="#0f766e">
+<rect x="362" y="30" width="100" height="38" rx="6"/>
+<rect x="472" y="30" width="88" height="38" rx="6"/>
+<rect x="570" y="30" width="72" height="38" rx="6"/>
+<rect x="362" y="130" width="100" height="38" rx="6"/>
+<rect x="204" y="230" width="148" height="38" rx="6"/>
+</g>
+<g fill="none" stroke="#8b949e" stroke-width="1.5" stroke-dasharray="5 4">
+<rect x="472" y="130" width="88" height="38" rx="6"/>
+<rect x="570" y="130" width="72" height="38" rx="6"/>
+<rect x="362" y="230" width="280" height="38" rx="6"/>
+</g>
+<g fill="#ffffff" font-size="13">
+<text x="278" y="54">Issuer-signed JWT</text>
+<text x="412" y="54">given_name</text>
+<text x="516" y="54">birthdate</text>
+<text x="606" y="54">address</text>
+<text x="278" y="154">Issuer-signed JWT</text>
+<text x="412" y="154">given_name</text>
+<text x="696" y="154">KB-JWT</text>
+<text x="278" y="254">given_name: John</text>
+</g>
+<g class="q" font-size="13">
+<text x="516" y="154">withheld</text>
+<text x="606" y="154">withheld</text>
+<text x="502" y="254">two digests, no names or values</text>
+</g>
+<rect x="204" y="300" width="14" height="14" rx="3" fill="#6e56cf"/>
+<rect x="318" y="300" width="14" height="14" rx="3" fill="#0f766e"/>
+<rect x="424" y="300" width="14" height="14" rx="3" fill="none" stroke="#8b949e" stroke-width="1.5" stroke-dasharray="3 2"/>
+<g class="q" font-size="12" text-anchor="start">
+<text x="225" y="311">signed JWT</text>
+<text x="339" y="311">Disclosure</text>
+<text x="445" y="311">not disclosed</text>
+</g>
+</svg>
