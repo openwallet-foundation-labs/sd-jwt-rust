@@ -16,7 +16,7 @@ them to disclose, and the Verifier can still check that the Issuer signed them.
 ## Quick start
 
 ```shell
-cargo add sd-jwt-rs@0.8 jsonwebtoken@11 serde_json
+cargo add sd-jwt-rs@0.8 jsonwebtoken@12 serde_json
 ```
 
 ```rust
@@ -103,7 +103,7 @@ its draft. The [changelog](CHANGELOG.md) says how to migrate from 0.7.
 
 - Enable exactly one of `rust_crypto` and `aws_lc_rs`. With both, or neither, the
   builtins panic unless the application installs a `jsonwebtoken` `CryptoProvider` itself.
-- Use `jsonwebtoken` 11, whose key types are part of this API.
+- Use `jsonwebtoken` 12, whose key types are part of this API.
 
 ## Before you use it in production
 
@@ -113,8 +113,6 @@ its draft. The [changelog](CHANGELOG.md) says how to migrate from 0.7.
   as `exp`, with `SDJWTVerifierOptions::with_required_claims`.
 - **Tie keys to Issuers.** The builtin signature verifier does not look at `iss`. If you
   trust several Issuers, [check it yourself](https://docs.rs/sd-jwt-rs/latest/sd_jwt_rs/guide/verifying/index.html#the-issuer).
-- **For RSA signatures, sign with `aws_lc_rs`.** The `rsa` crate behind `rust_crypto` has a
-  timing side channel, [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071).
 
 ## Documentation
 

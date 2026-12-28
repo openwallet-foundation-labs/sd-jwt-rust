@@ -28,7 +28,7 @@ delegate-transaction-data = ["delegate"]
 async-trait = "0.1"
 base64 = "0.23.1"
 hmac = "0.13.0"
-jsonwebtoken = "11.0.0"
+jsonwebtoken = "12.0.0"
 lazy_static = { version = "1.4", optional = true }
 log = "0.4"
 rand = { version = "0.10.2", features = ["thread_rng"] }
@@ -47,9 +47,7 @@ pollster = { version = "0.4", features = ["macro"] }
 
 # On wasm32-unknown-unknown, randomness and the clock come from the JavaScript host.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-# Not used directly: enables the JavaScript backend of both getrandom versions
-# in the dependency tree (0.2 via jsonwebtoken, 0.4 via rand).
-getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+# Not used directly: enables the JavaScript backend for jsonwebtoken and rand.
 getrandom = { version = "0.4", features = ["wasm_js"] }
 js-sys = "0.3"
 

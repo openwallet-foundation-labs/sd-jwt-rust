@@ -2245,7 +2245,7 @@ mod tests {
             base64url_decode("24QLWXJ18wtbg3k_MDGhGM17Xh39UftuxbwJZzRLzkA").unwrap();
         let forged_signature = jsonwebtoken::crypto::sign(
             signing_input.as_bytes(),
-            &EncodingKey::from_secret(&public_key_bytes),
+            &EncodingKey::from_secret(&public_key_bytes).unwrap(),
             Algorithm::HS256,
         )
         .unwrap();
