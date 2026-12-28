@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## [0.8.0] - Unreleased
+## [0.8.0] - 2026-12-28
 
 This release implements RFC 9901 for the Issuer, Holder and Verifier, and makes the API async-first, with signing and verification done by injectable signers and signature verifiers. It adds the General JSON Serialization with several Issuer signatures, more digest algorithms, wasm32 support, and Delegate SD-JWT behind a feature flag.
 

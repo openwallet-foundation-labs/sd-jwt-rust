@@ -2,7 +2,7 @@
 name = "sd-jwt-rs"
 version = "0.8.0"
 edition = "2021"
-license = "Apache-2.0 OR MIT"
+license = "Apache-2.0"
 description = "Rust implementation of Selective Disclosure for JWTs (SD-JWT, RFC 9901), with Delegate SD-JWT support."
 rust-version = "1.88.0"
 authors = ["Abdulbois Tursunov <abdulbois.tursunov@dsr-corporation.com>, Sergey Minaev <sergey.minaev@dsr-corporation.com>"]
