@@ -29,7 +29,7 @@ This release implements RFC 9901 for the Issuer, Holder and Verifier, and makes 
   - an `x5t` or `x5t#S256` that is not a base64url digest of the right length
   - a KB-JWT whose presentation does not include the Holder's whole `cnf`
 - A JWT with a `crit` header parameter is rejected, and so is a JWS JSON SD-JWT that has a header parameter in both the protected and unprotected header (#72)
-- The minimum supported Rust version is 1.88 (#67), and `jsonwebtoken` is 12. Its `EncodingKey`, `DecodingKey` and `Jwk` are part of this API, so depend on the same major version
+- The minimum supported Rust version is 1.88 (#67), and `jsonwebtoken` is 12 (#92). Its `EncodingKey`, `DecodingKey` and `Jwk` are part of this API, so depend on the same major version
 - The default crypto backend is RustCrypto; 0.7.1 used `ring`. Without default features, enable either `rust_crypto` or `aws_lc_rs` (#67)
 - The Verifier and the Holder reject more malformed input, as RFC 9901 requires; see [Changed](#changed) and [Fixed](#fixed)
 
@@ -96,7 +96,7 @@ This release implements RFC 9901 for the Issuer, Holder and Verifier, and makes 
   - Verifier: a chain is accepted only with `SDJWTVerifierOptions::with_delegation(true)`. `SDJWTVerifier::verify_delegation` lets a Delegate Holder check a chain it received, and `SDJWTVerifier::delegation` reports `SDJWTVerifiedDelegation { delegate_payloads, cnfs, link_claims }`. Delegate Payloads are never merged into `verified_claims`
   - Error variants for chains (`Chain*`, `MissingChainBinding`, `InvalidChainBinding`, `InvalidDelegatePayload`) and `SDJWTComponent::ChainLink`. A chain is limited by `MAX_DELEGATION_DEPTH` and `MAX_DELEGATE_ALTERNATIVES` (32 each). Chains in the JSON serializations and delegation-policy claims are not supported
 - OpenID4VP `transaction_data` for delegation (draft §7.1) behind the `delegate-transaction-data` feature, which enables `delegate`. It adds `DelegateTransactionData`, `EncodedDelegateTransaction`, `DelegateTransactionRequest`, `DelegateFormat`, `TransactionHashing`, `SDJWTHolder::delegate_from_transaction_data`, `SDJWTVerifier::verify_delegation_from_transaction_data` and `Error::TransactionMismatch` (#84, #88, #89)
-- Guides in the API documentation, as `sd_jwt_rs::guide`, and a runnable example in `examples/`. They replace the detailed sections of the README
+- Guides in the API documentation, as `sd_jwt_rs::guide`, and a runnable example in `examples/`. They replace the detailed sections of the README (#92)
 - The interop tool in `generate/` tests against sd-jwt-python and sd-jwt-js, and its build is checked in CI (#64, #66, #68)
 
 ### Changed
